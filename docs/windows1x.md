@@ -6043,3 +6043,99 @@ vector table; the next `int 21h` vector goes to `FF01:28C3` and the machine trap
 question is not "which register is wrong" but "which table entry was the helper supposed to read" --
 that entry is filled by code we have not identified yet, and static disassembly of `WIN200.BIN` is
 unreliable because the module relocates 0x6D-byte blocks around `cs:0x0034`-`cs:0x9848`.
+
+## Round 55 -- mapping 2.03's module loader, one call site at a time (investigation, no version bump)
+
+Round 54 left the question "which table entry was the helper supposed to read". This round replaced
+that with something much narrower: the loader is now mapped, its only caller is known, and the
+failing call has a shape that can be compared against the helper's sixteen other call sites.
+
+### The only caller
+
+A scan of the live module for near `call` instructions targeting `86E7` finds exactly one:
+`0E68:810D`. A memory snapshot taken the moment that instruction is reached
+(`UEFIDOS_DUMP_AT=0E68:86E7`, `build/mem_entry.bin`, step 2671, `SP=18D5:0170 DS=9FA1 ES=0E3A
+SS=18D5`) has the return address `8110` sitting at the top of the stack, which confirms the frame.
+The caller is short and readable:
+
+```
+80f7: mov %sp,%di                  ; DI = a 0x88-byte scratch block on the stack
+80f9: mov %cs:0x7cc4,%es           ; ES = the segment that block lives in (0E3A)
+80fe: mov %cs:0x26,%ax             ; AX = cs:[0026]
+8102: mov %ax,%es:0x3e             ; descriptor field 3E = that word
+8106: push %cs:0x7cc4 / 810b: push %ss / 810c: push %di
+810d: call 0x86e7                  ; load the module described by that block
+8110: add $0x88,%sp
+8114: or %ax,%ax                   ; test the result
+```
+
+`cs:[7CC4]` is a cell the kernel computes for itself from `SS` plus a size
+(`845E: mov ax,ss / 8460: add ax,bx / 8462: mov cs:[7CC4],ax`), so the descriptor is a stack
+block, not a file image.
+
+### What 86E7 is
+
+It is an NE module loader, and it is written against a descriptor whose first bytes are an **NE
+header** (`4E 45 05 01` = "NE", linker version 5.1 -- Windows 2.x):
+
+```
+86ef: lds %si,0x4(%bp)      ; arg1 = the descriptor block
+86f4: mov (%si),%al         ; byte 0 of the block
+86f6: inc %ax / 86f7: mov %ax,-0x2(%bp)
+86fa: mov 0x8(%bp),%ds      ; DS = arg3 = the block's segment
+86fd: xor %si,%si
+86ff: mov 0x4(%si),%di / add 0x6(%si),%di        ; entry table offset + length
+8705: mov 0x1c(%si),%cx / add cx / add cx        ; segment count, 3 words each
+8715: mov 0x30(%si),%cx / add cx / add cx / add cx  ; movable entries, 5 words each
+8720: add $0x10,%di / 8723: add -0x2(%bp),%di     ; data area + count+1  -> DI = 0x3D3
+8726: xor %ax,%ax / push %ax / push %ax / push %di
+872d: call 0x5caf                                 ; <- the call that returns 0
+8730: sub -0x2(%bp),%di
+8733: mov %ax,%es                                 ; <- ES = 0 here, and everything after is a lie
+8738: mov $0x40,%cx / 873c: rep movsb             ; copy 64 header bytes to ES:0
+873e: mov %es:0x1c,%cx / 8743: mov %di,%es:0x22
+8748: movsw / movsw / and $0x11f9,%ax / or $0xc000,%ax / stos / movsw / stos / loop
+8758: mov %es:0x26,%cx / sub %es:0x24,%cx / mov %di,%es:0x24 / rep movsb
+```
+
+So after the copy it *builds the segment table in the destination segment*: per entry it masks the
+flags word with `0x11F9` and ORs in `0xC000`, then records the rebuilt table offsets at `ES:0x22`
+and `ES:0x24`. That is a loader that has been handed zero paragraphs and is writing the whole
+module structure to segment `0000`.
+
+### The helper, and why "0" is not automatically an error
+
+`0E68:5CAF` is the segment/block request routine (`inc bp / push bp ...` -- the classic Windows
+`INC BP` frame marker -- then `call 5994`, `xor dx,dx`, `mov ax,[bp+0x0A]`,
+`lea bx,[bp+6]`, `call 5BE2` which divides a 32-bit size by 16 into paragraphs and collapses to
+`FFFE` on overflow, `call 4B9E`, `call 599F`, `retf 6`). Its sixteen other call sites all push
+**three words whose third is a flags/type word**: `0002`, `0022`, `3002`, `3040`, `8042`, `A040`.
+The loader at `0x8726` is the only caller that pushes `0` there (`xor ax,ax` immediately before),
+and it is also the only caller that is ever reached in a failing run: probes at `0E68:0608`,
+`0E68:0898` and `0E68:22D3` report "never reached".
+
+`0x4B9E` is not an allocator: `dec bp / je 4ba4 / jmp 4bb9`, then `4ba4: or %ax,%ax / ret` and
+`4bb9: xor %ax,%ax / ret`. It leaves AX exactly as it arrived. So the helper returns AX=0 because
+AX was 0 on entry, and the "segment" the loader uses is whatever AX happened to hold.
+
+### Two more explanations closed
+
+- **MZ relocation cannot be involved.** `WIN200.BIN`'s header says `crlc = 0`: it has no relocation
+  entries at all (earlier notes read `lfarlc=0040` as "64 relocations" -- it is only the offset
+  where a table *would* start). There is nothing for a relocator to get wrong.
+- **`WIN200.BIN` is not an NE file.** The load module at file offset `0x200` begins `0E 1F`
+  (`push cs` / `pop ds`), so a static scan for an NE header finds nothing; the `NE 05 01` seen at
+  `0E3A:0` is the *stack descriptor* the caller built, describing a three-segment module.
+  Related: `cs:0` in memory is a runtime structure (`+0x0A=65D8 +0x0C=66D8 +0x12=9FA1 +0x26=0203
+  +0x30=0001 +0x36=FFFF`) that does not match the file, so Round 54's "`cs:[0x0020]` is a file cell
+  nobody initialises" is wrong: the cell is zero in a live descriptor, and byte-pattern scans for
+  instructions writing `cs:[0020]`/`cs:[0022]` across the whole first megabyte find only four
+  unaligned false hits.
+
+### Where this leaves it
+
+Windows 2.03 dies on the **first** use of its own segment request routine, at step ~2670, before
+opening a single file. Everything the loader needs is inside the descriptor WIN.COM built on the
+stack, and that descriptor reports sizes that reduce to zero paragraphs. The next round should
+watch the block get *filled* (break on `0E68:80F7`, dump the 0x88 bytes, then break again at
+`0E68:8106`) rather than reading the width of the failure after the fact.
