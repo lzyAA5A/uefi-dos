@@ -1355,13 +1355,14 @@ void int21_handler(Emu *e)
     }
     case 0x48: {                                 /* allocate memory */
         u16 ds = 0, max_free = 0;
+        u16 want = e->bx;                        /* keep the request for the trace */
         if (!arena_alloc(e, e->bx, &ds, &max_free)) {
             e->bx = max_free;
 #ifdef UEFIDOS_HOST
             arena_dump(e, "AH=48h failed");
             if (getenv("UEFIDOS_TRACE_EXEC") || trace_lowmem())
                 fprintf(stderr, "[mem] 48h need=%04X fail max=%04X psp=%04X\n",
-                        (unsigned)e->bx, (unsigned)max_free, (unsigned)g_dos.psp_seg);
+                        (unsigned)want, (unsigned)max_free, (unsigned)g_dos.psp_seg);
 #endif
             set_err(e, 8);                       /* insufficient memory */
             return;

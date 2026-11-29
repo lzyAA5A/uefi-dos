@@ -5899,3 +5899,88 @@ is inside WIN200.BIN's own loader, and it is the next thing to trace (the same
 
 Windows 1.01 (desktop, pointer, Control Panel) and Windows 1.04 (desktop,
 Calendar launch) are unaffected by the move; `--itest` stays at 96/0.
+
+## Round 53 -- 2.03's own NE bootstrap, and three hypotheses killed (investigation, no version bump)
+
+Round 52 ended with the loader helper at `0E68:5CAE` returning 0 in `AX`, and the
+`rep movsb` that follows copying 64 bytes of the NE header onto the interrupt
+vector table.  This round took that apart; the round is recorded because every
+one of the numbers below cost a run.
+
+### The argument is a SIZE, not a segment
+
+The caller (`0E68:86E7`) walks the NE header and accumulates the size of its
+header tables:
+
+```
+86ff: mov di,[si+4]    ; entry table offset       = 0x0062
+8702: add di,[si+6]    ; + entry table length     = 0x0276  -> 0x02D8
+8705: mov cx,[si+1c]   ; + segment count (3) x1, x2
+8715: mov cx,[si+30]   ; + movable entry count (0x24), x2, x4
+8720: add di,0x10
+8723: add di,[bp-2]    ; + the count byte read from the far pointer's buffer
+                       ;                            -> DI = 0x03D3 = header size
+```
+
+and then does, with `push cs ; call near` (which is how a 16-bit far call is
+spelled when the callee is in the same segment):
+
+```
+8728: push ax (0) ; push ax (0) ; push di        ; args: 0, 0, 0x03D3
+872c: push cs
+872d: call 0E68:5CAF
+8730: sub di,[bp-2] / mov es,ax / xor di,di / mov cx,0x40 / rep movsb
+```
+
+Inside the callee `[bp+4]` is therefore the **pushed CS**, not the size, and:
+
+```
+5be2: mov dx,ss:[bx+2] / mov bx,ss:[bx]   ; the 32-bit size from the arg block
+5bf7: shr dx,1 / rcr bx,1 (x4)            ; size -> paragraphs = 0x003E
+5c0c: mov cx,[bp+4] / dec cx / mov es,cx  ; ES = CS-1 (the last paragraph before
+                                          ; the module: the PSP area)
+5c1f: cmp cx,es:[di+1]                    ; DI was zeroed by the call at 5cb6
+5c30: mov es,es:[di+1] ; cmpw $0x454e     ; a far pointer to the NE header lives
+                                          ; there, and it is tested for "NE"
+```
+
+and the value the caller uses as `ES` comes out of the tail:
+
+```
+5cab: call 5bce
+5cae: ret
+5bce: mov es,cs:[0x0020] / mov cx,cs:[0x0022] / jcxz +2 / mov es,cx
+5bdc: mov cx,es:[0x004e] / ret            ; CX = a segment out of module state
+```
+
+**Measured at the moment of the call** (`UEFIDOS_DUMP_AT=0E68:5BCE`,
+`build/mem_mod.bin`): `cs:[0x0020] = 0000`, `cs:[0x0022] = 0000`, i.e. **the
+module state the bootstrap reads was never initialised**.  Both words are zero,
+so `ES = 0`, `CX = [0:0x4E] = 0`, and the caller's `mov es,ax` writes the header
+over the IVT.
+
+### Hypotheses tested and killed
+
+- **CPU profile**: `UEFIDOS_MACHINE=xt` (8088 XT identity) produces the *same*
+  trap at the same place, so the 286/AT model is not the trigger.
+- **Coprocessor**: `UEFIDOS_NOFPU=1` — same trap.  Not the 8087 either.
+- **Memory allocation**: with `UEFIDOS_TRACE_LOWMEM=1` the only allocation calls
+  are `[mem] 4Ah es=0D00 want=0109 ok` and `[mem] 48h need=FFFF fail
+  max=91B5 psp=0D00`.  The `FFFF` request is the classic "how much is there?"
+  probe, our answer (583 KB free, error 8) is what real DOS gives, and 2.03 never
+  asks again -- so memory sizing is not the blocker.
+  (The trace used to print the *returned* maximum in the `need` field; it now
+  keeps the real request in a local `want` -- `src/emu/int21.c`, `case 0x48`.)
+
+### What this means for the next round
+
+The kernel dies in its very first bootstrap step, before it loads a single
+driver: the whole DOS call ring before the trap is
+`AH=30, 52, 35, 25, 25, 43, 3D, 57, 3E` -- no `system.drv`, no `display.drv`, no
+fonts.  So the question is not "which driver is missing" but **who is supposed to
+write `cs:[0x0020]` / `cs:[0x0022]` of the loaded module**, and that writer is
+almost certainly the media's own `WIN.COM` (6990 bytes), which loads WIN200.BIN
+and then jumps into it.  The next step is a write trace over the first few
+thousand steps with the program counter recorded (the emulator has the hooks --
+`UEFIDOS_TRACE_TICKW` is exactly this shape for `0040:006C`), pointed at
+`0E680+0x20`, to see whether WIN.COM touches it at all.
