@@ -6132,6 +6132,23 @@ AX was 0 on entry, and the "segment" the loader uses is whatever AX happened to 
   instructions writing `cs:[0020]`/`cs:[0022]` across the whole first megabyte find only four
   unaligned false hits.
 
+### The descriptor is not the problem
+
+Breaking at `0E68:80F7`, again at `0E68:8106` and once more at `0E68:86E7`
+(`build/mem_pre.bin`, `build/mem_fill.bin`, `build/mem_entry.bin`) shows the 0x88-byte block at
+`0E3A:0000` is a complete, self-consistent NE header already before the caller runs:
+`4E 45 05 01` = "NE", version 5.1, entry table offset `0062`, entry table length `0276`, flags
+`8001`, and the size the loader derives (`0x62 + 0x276 + 3*segcount + 5*movable + 0x10 +
+first_byte + 1` = `0x3D3`) matches. The only bytes that change between the three snapshots are
+`3E/3F: 0000 -> 0203`, written by the caller itself. So the input to the request is sound and the
+zero comes out of the lookup, not out of the descriptor.
+
+`cs:[0x14]` is `0000` at that moment while the word it is compared against --
+`(CS-1):0001` = `0E67:0001` -- is `3FCD`. Tested with a new one-shot knob
+`UEFIDOS_FORCE=<hex linear>:<hex word>` (keep forcing one word of guest memory to a value,
+diagnostic only) at `E694:3FCD`: identical trap, same `ss:sp=0E68:6574`. So that particular
+comparison is not the branch that decides the outcome.
+
 ### Where this leaves it
 
 Windows 2.03 dies on the **first** use of its own segment request routine, at step ~2670, before

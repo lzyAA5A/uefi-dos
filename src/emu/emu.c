@@ -1440,6 +1440,35 @@ static void wwatch_init(void)
             (unsigned long)g_ww_base, (unsigned long)(g_ww_base + g_ww_len - 1));
 }
 
+/* UEFIDOS_FORCE=<hex linear>:<hex word> -- keep forcing one word of guest memory
+ * to a value.  Diagnostic only: it answers "would this cell change the outcome?"
+ * without having to find the code that is supposed to write it. */
+static void force_cell(Emu *e)
+{
+    static int on = -1;
+    static u32 lin;
+    static u16 val;
+    if (on < 0) {
+        const char *s = getenv("UEFIDOS_FORCE");
+        on = 0;
+        if (s && *s) {
+            unsigned l = 0, v = 0;
+            if (sscanf(s, "%x:%x", &l, &v) == 2) {
+                lin = l;
+                val = (u16)v;
+                on = 1;
+                fprintf(stderr, "[force] keeping %05lX at %04X\n",
+                        (unsigned long)lin, (unsigned)val);
+            }
+        }
+    }
+    if (on <= 0) return;
+    if (lin + 1 < e->ram_size) {
+        e->mem[lin] = (u8)(val & 0xFF);
+        e->mem[lin + 1] = (u8)(val >> 8);
+    }
+}
+
 static void wwatch(Emu *e, u32 a, u8 v)
 {
     if (g_ww_on < 0) wwatch_init();
@@ -6568,6 +6597,9 @@ int emu_run(Emu *e)
                 }
                 timer_pace(total, now);
                 pit_sample((u32)now);
+#ifdef UEFIDOS_HOST
+                force_cell(e);
+#endif
             }
         }
         /* IRQ0 (timer, 18.2 Hz) and IRQ1 (keyboard) go to the guest's own
