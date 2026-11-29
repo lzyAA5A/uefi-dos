@@ -1414,6 +1414,42 @@ static int trace_tickw(void)
     if (on < 0) on = getenv("UEFIDOS_TRACE_TICKW") ? 1 : 0;
     return on;
 }
+
+/* UEFIDOS_WATCH_WRITE=<hex linear>[:<len>] -- report every guest write into a
+ * small window of memory together with the instruction that made it.  This is
+ * how to answer "who was supposed to initialise this word?": point it at the
+ * word and read the CS:IP of the writes (or find that there are none). */
+static u32 g_ww_base;
+static u32 g_ww_len = 2;
+static int g_ww_on = -1;
+static unsigned g_ww_count;
+
+static void wwatch_init(void)
+{
+    const char *s = getenv("UEFIDOS_WATCH_WRITE");
+    g_ww_on = 0;
+    if (!s || !*s) return;
+    g_ww_base = (u32)strtoul(s, NULL, 16);
+    const char *c = strchr(s, ':');
+    if (c) {
+        u32 n = (u32)strtoul(c + 1, NULL, 16);
+        if (n) g_ww_len = n;
+    }
+    g_ww_on = 1;
+    fprintf(stderr, "[wwatch] watching writes to %05lX..%05lX\n",
+            (unsigned long)g_ww_base, (unsigned long)(g_ww_base + g_ww_len - 1));
+}
+
+static void wwatch(Emu *e, u32 a, u8 v)
+{
+    if (g_ww_on < 0) wwatch_init();
+    if (g_ww_on <= 0) return;
+    if (a < g_ww_base || a >= g_ww_base + g_ww_len) return;
+    if (g_ww_count < 64)
+        fprintf(stderr, "[wwatch] write %02X to %05lX at %04X:%04X\n",
+                (unsigned)v, (unsigned long)a, e->cs, e->ip);
+    g_ww_count++;
+}
 #endif
 
 void emu_wb(Emu *e, u16 seg, u16 off, u8 v)
@@ -1425,6 +1461,7 @@ void emu_wb(Emu *e, u16 seg, u16 off, u8 v)
     if ((a & 0xFFFFCu) == 0x46Cu && trace_tickw())
         fprintf(stderr, "[tickw] guest wrote %02X to 0040:%04X at %04X:%04X\n",
                 (unsigned)v, (unsigned)off, e->cs, e->ip);
+    wwatch(e, a, v);
 #endif
     watch_write(e, a, v);
     e->mem[a] = v;

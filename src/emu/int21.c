@@ -1356,6 +1356,9 @@ void int21_handler(Emu *e)
     case 0x48: {                                 /* allocate memory */
         u16 ds = 0, max_free = 0;
         u16 want = e->bx;                        /* keep the request for the trace */
+#ifndef UEFIDOS_HOST
+        (void)want;
+#endif
         if (!arena_alloc(e, e->bx, &ds, &max_free)) {
             e->bx = max_free;
 #ifdef UEFIDOS_HOST

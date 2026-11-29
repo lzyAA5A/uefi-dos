@@ -29,6 +29,20 @@ before our halving and clamping), the device table printed both before and after
 the ten-second probe, a `ps/2 aux:` line, and a verdict that says "counts arrive
 on one axis only" out loud.
 
+1.11.4 fixes a one-byte program in the Windows 2.03 tree and closes off three
+more explanations for its refusal to boot.  The flattened dump of the 2.03 media
+carries placeholder stubs named `WINDOWS_<NAME>`, and `WINDOWS_MSDOS.EXE` is
+**one byte**; the install script stripped the prefix and copied files in
+directory order, so that stub landed on top of the real 46224-byte MS-DOS
+Executive while `SYSTEM.INI` said `shell=msdos.exe`.  It now copies real names
+first and lets a `WINDOWS_` file only fill a gap.  On the bootstrap itself: a new
+host knob `UEFIDOS_WATCH_WRITE=<linear>[:len]` reports every write into a window
+of memory with the instruction that made it, and pointed at the module state the
+loader reads (`cs:[0x0020]` / `cs:[0x0022]`) it shows **nobody ever writes those
+words**; moving the program load segment (`UEFIDOS_PSP_SEG` at `1000h`, `2000h`,
+`3000h`, `4000h`) moves the fault by exactly that much and changes nothing; and
+five runs with and without a fixed tick period all stop at the same instruction.
+
 1.11.3 moves the **DOS data area into low memory** and Windows 2.03 stops
 saying `Incorrect DOS version`.  The list of lists, the DPB chain, the SFT and the
 swappable data area used to live at `F000` (linear 960 KB); they now live at
@@ -184,7 +198,7 @@ is the extended-memory probe: version, free block, allocate, move in, move back,
 compare, 32-bit offset, free -- the XMS ABI exercised from inside DOS.  `TYPE B*.TXT` prints the result (TYPE now
 accepts wildcards, because a batch file cannot know today's date).
 
-Version **1.11.3**.  Verified here by: the 8086 + 186/286 + **8087** instruction
+Version **1.11.4**.  Verified here by: the 8086 + 186/286 + **8087** instruction
 suite (96 of 96), the host harness shell, FAT16/32 and dual-case checks, a 1.5 GB
 single-file write/read on a 1.9 GB FAT16 volume, split-file joining, the 8 GB
 extended-memory pool (claimed, 64 MB written and verified, the last 64 KB past

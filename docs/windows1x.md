@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.11.3).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.11.4).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -5984,3 +5984,62 @@ and then jumps into it.  The next step is a write trace over the first few
 thousand steps with the program counter recorded (the emulator has the hooks --
 `UEFIDOS_TRACE_TICKW` is exactly this shape for `0040:006C`), pointed at
 `0E680+0x20`, to see whether WIN.COM touches it at all.
+
+## Round 54 -- a one-byte Executive, a word nobody writes, and a load address that changes nothing (1.11.4)
+
+The 2.03 thread was carried three more steps. None of them booted Windows, but one of them was a
+genuine defect in the install tree that we had been carrying for a while, and one of them closed
+off a whole family of explanations.
+
+### The MS-DOS Executive in the tree was one byte long
+
+`F:\1231\_tmp\w203full\WINDOWS\MSDOS.EXE` held **1 byte**. The flattened dump of the media
+carries placeholder stubs whose names are the real name with a `WINDOWS_` prefix, and
+`WINDOWS_MSDOS.EXE` is one of them (`F:\1231\_tmp\win203x\WINDOWS_MSDOS.EXE`, 1 byte). `mk203.ps1`
+stripped the prefix and copied files in directory order, so the stub could land on top of the real
+46224-byte Executive; `SYSTEM.INI` then had `shell=msdos.exe` pointing at a one-byte program.
+
+Fixed twice over: the real file was copied into the tree from `F:\1231\_tmp\win203c\MSDOS.EXE`
+(46224 B, `build\w203full.img` rebuilt), and `build\mk203.ps1` now copies plain names in a first
+pass and only lets a `WINDOWS_`-prefixed file fill a gap or replace another stub (anything over 200
+bytes wins), then prints any file still under 200 bytes in the tree. The bootstrap fault is
+unchanged, so the Executive was not the blocker -- but a one-byte shell would have been the next
+wall immediately after it.
+
+### Nobody writes the module state the loader reads
+
+The `rep movsb` that lands on the IVT is driven by a value the loader gets back from its own
+helper: `0E68:5BCE mov es,cs:[0x0020]` / `mov cx,cs:[0x0022]` / `mov cx,es:[0x004E]`. With
+`cs:[0x0020]` and `cs:[0x0022]` both zero the helper hands back a zero segment, and the caller's
+`mov es,ax` then makes the copy run at `0000:0000`.
+
+New host knob **`UEFIDOS_WATCH_WRITE=<hex linear>[:len]`** answers "who initialises this word?" by
+printing every write into a small window with the instruction that made it. Pointed at
+`0E6A0:4` (that is `cs:[0x0020]` for the module's base) it printed the banner line and **not one
+write** for the whole run: the words are never touched by anybody, so "somebody forgot to set them"
+is the wrong model.
+
+### Three more hypotheses closed
+
+- **Load address is irrelevant.** `UEFIDOS_PSP_SEG` at `0x1000`, `0x2000`, `0x3000` and `0x4000`
+  moves the whole failure by exactly that much and changes nothing about it
+  (`[halt] segment trap at FF01:28C3 ss:sp=<base+0x68>:6574`), so it is not an alignment or
+  arena-location problem.
+- **Protecting the IVT does not rescue it.** An `UEFIDOS_GUARD_IVT` experiment (drop guest writes
+  below `0400h`) kept the vectors intact, but the machine then trapped at `0000:0000` with
+  `ax=0F6D`, because the guard also ate the vector installs our own INT 21h AH=25h performs -- the
+  experiment was confounded, and the guard has been removed rather than shipped half-working.
+- **The failure is deterministic.** Five runs at `UEFIDOS_MAX_STEPS=60000000` (three plain, two
+  with `UEFIDOS_TICK_STEPS=65536`) all end at `[halt] segment trap at FF01:28C3 ss:sp=0E68:6574
+  ax=0C00 exit=00FE`. It is not a race with the timer; earlier "it stops at different steps"
+  readings came from runs that hit the instruction limit while still inside the splash-logo loop at
+  `0E07:003E`.
+
+### What is left
+
+2.03's real-mode kernel runs its CON-scan (Round 52), then walks its own module tables, asks this
+helper for a segment, is handed zero, and copies 64 bytes of its NE header onto the interrupt
+vector table; the next `int 21h` vector goes to `FF01:28C3` and the machine traps. The remaining
+question is not "which register is wrong" but "which table entry was the helper supposed to read" --
+that entry is filled by code we have not identified yet, and static disassembly of `WIN200.BIN` is
+unreliable because the module relocates 0x6D-byte blocks around `cs:0x0034`-`cs:0x9848`.
