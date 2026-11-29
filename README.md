@@ -29,6 +29,18 @@ before our halving and clamping), the device table printed both before and after
 the ten-second probe, a `ps/2 aux:` line, and a verdict that says "counts arrive
 on one axis only" out loud.
 
+1.11.5 is a diagnostics release for the Windows 2.03 hunt.  Two host knobs were added:
+`UEFIDOS_WATCH_WRITE=<hex linear>[:len]` prints every write into a window of guest memory
+together with the instruction that made it, and `UEFIDOS_FORCE=<hex linear>:<hex word>` keeps
+forcing one word to a value, which is how "would this cell change the outcome?" gets answered
+in one run instead of in one theory.  Round 55 in `docs/windows1x.md` maps 2.03's module
+loader: it has exactly one caller (`0E68:810D`), it reads a complete NE header (version 5.1)
+out of a stack descriptor, derives a header size of `0x3D3` from that header, and asks the
+segment request routine `0E68:5CAF` for a destination -- which comes back zero, after which the
+loader rebuilds the whole segment table inside segment `0000`.  `WIN200.BIN` turned out to have
+no MZ relocation entries at all (`crlc = 0`) and is not an NE file, so neither relocation nor
+a mangled header can be the cause.
+
 1.11.4 fixes a one-byte program in the Windows 2.03 tree and closes off three
 more explanations for its refusal to boot.  The flattened dump of the 2.03 media
 carries placeholder stubs named `WINDOWS_<NAME>`, and `WINDOWS_MSDOS.EXE` is
@@ -198,7 +210,7 @@ is the extended-memory probe: version, free block, allocate, move in, move back,
 compare, 32-bit offset, free -- the XMS ABI exercised from inside DOS.  `TYPE B*.TXT` prints the result (TYPE now
 accepts wildcards, because a batch file cannot know today's date).
 
-Version **1.11.4**.  Verified here by: the 8086 + 186/286 + **8087** instruction
+Version **1.11.5**.  Verified here by: the 8086 + 186/286 + **8087** instruction
 suite (96 of 96), the host harness shell, FAT16/32 and dual-case checks, a 1.5 GB
 single-file write/read on a 1.9 GB FAT16 volume, split-file joining, the 8 GB
 extended-memory pool (claimed, 64 MB written and verified, the last 64 KB past
