@@ -31,7 +31,7 @@ foreach ($pair in @(@('W101', $w101), @('W104', $w104), @('W203', $w203))) {
 }
 
 # --- tools ------------------------------------------------------------------
-$tools = @('AUTOBANC.COM', 'XMSTEST.COM', 'INFO.COM', 'CAL.COM', 'SUM.COM', 'HEX.COM',
+$tools = @('AUTOBANC.COM', 'XMSTEST.COM', 'ARENA.COM', 'INFO.COM', 'CAL.COM', 'SUM.COM', 'HEX.COM',
            'CLOCK.COM', 'HELLO.COM', 'MOUSETST.COM', 'CGATEST.COM', 'CGATEXT.COM',
            'VRAM.COM', 'VESATEST.COM', 'GFXTEST.COM', 'KEYTEST.COM', 'DOS4TEST.COM')
 foreach ($t in $tools) {
@@ -58,7 +58,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.11.5 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.11.6 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
@@ -132,6 +132,7 @@ $readme = @(
     '                           lines are already in AUTOEXEC.BAT)',
     '  W203\   Windows 2.03   -- 286 build; its loader still faults, see below',
     '  TOOLS\  AUTOBANC.COM   autobanch, the performance test',
+    '  TOOLS\  ARENA.COM     walks the DOS memory chain (INT 21h AH=52h)',
     '          MOUSETST.COM   INT 33h mouse test',
     '          CGATEST.COM    CGA 320x200x4 colour test',
     '          VRAM.COM       video RAM / mode dump',

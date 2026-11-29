@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.11.4).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.11.6).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6156,3 +6156,103 @@ opening a single file. Everything the loader needs is inside the descriptor WIN.
 stack, and that descriptor reports sizes that reduce to zero paragraphs. The next round should
 watch the block get *filled* (break on `0E68:80F7`, dump the 0x88 bytes, then break again at
 `0E68:8106`) rather than reading the width of the failure after the fact.
+
+## Round 56 -- 2.03's module loader, found from the file up (1.11.6)
+
+The first thing this round did was throw away a wrong assumption that had been poisoning every
+reading of the 2.03 crash: the live module's **base mapping**. Static disassembly of `WIN200.BIN`
+had been treated as "file offset 0x200+ip equals cs:0+ip", and it is not. Searching live memory for
+the byte pattern of the 5CAF wrapper found it at **file offset 0x638F** for `cs:0x5CAF`, and the
+loader body at file **0x8DC7** for `cs:0x86E7` -- both exactly **+0x6E0**. With that base the live
+image and the file agree in **133 of 224288 bytes** (14 small runs: the fields DOS itself fills),
+i.e. the module is loaded intact and nothing in the emulator is corrupting it. Every earlier
+"the module relocates 0x6D-byte blocks so static reading is unreliable" note was a symptom of the
+wrong base, not of relocation.
+
+### What the loader actually does
+
+Re-read from the file with the right base, `0E68:86E7` is:
+
+```
+86e7  push bp / mov bp,sp / sub sp,2 / push si / push di
+86f2  lds si,[bp+4]        ; arg1 = the NE descriptor (built on the stack)
+86f4  xor ax,ax / mov al,[si] / inc ax / mov [bp-2],ax   ; = 0x1E
+86fa  mov ds,[bp+8]        ; arg3 = the module data segment (9FA1)
+86ff  mov di,[si+4] / add di,[si+6] / mov cx,[si+1C] ... ; table sizes -> DI = 0x3D3
+8726  xor ax,ax / push ax / push ax / push di / push cs / call 5caf
+8730  sub [bp-2],di
+8733  mov es,ax            ; <-- the destination segment
+8735  xor di,di / cld / mov cx,0x40 / rep movsb   ; copy the 64-byte NE header into ES:0
+873e  mov es:[1C],cx / mov es:[22],di / ...       ; then build the segment table there
+```
+
+and its only caller `0E68:80F7` uses the same value:
+
+```
+810d  call 86e7
+8110  add sp,0x88 / or ax,ax / je retry
+8118  mov es,ax / mov cs:[0x14],ax / incw es:2 / mov si,es:[22] ...
+```
+
+So both frames agree: **`5CAF` must return the new module's segment in AX**. The call is
+`5CAF(size = 0x3D3, type = 0)`, and other call sites confirm the contract (`0x22D0` does
+`call 5caf / or ax,ax / jne ok / jmp error`, then `dec ax / mov ds,ax`; `0x8860` does the same with
+type `0x1000`; the third variant takes `0x3040`). The type word is a flag set: AH bit 5 selects
+"hand back the module's own block", other bits ride along into the returned handle.
+
+### Why it returns zero here
+
+Traced with `UEFIDOS_TRACE_WINDOW`, the routine takes the "no module yet" branch:
+
+* `5C17 cmpb $0,cs:[0x10C]` -- `0x10C` is 1 in the file itself, so the module-list walk at
+  `5C1F..5C57` is skipped by design (forcing it to 0 runs the walk, hands `ES=3FCD`, finds no "NE"
+  header there and reaches the same tail).
+* the tail reaches `5C9E je 5CAB` -> `5CAB call 5BCE`, and `5BCE` is
+  `mov es,cs:[0x20] / mov cx,cs:[0x22] / jcxz / mov es,cx / mov cx,es:[4E]`.
+  `cs:[0x20]` is **0 in the file too** (`cs:0x00..0x7F` of the file's module header and of live
+  memory differ only where DOS writes), so `ES` becomes 0 and `CX` is read out of the IVT.
+* the wrapper then calls `4B9E` (the arena commit helper) and returns whatever AX holds. `4B9E`
+  only ever puts a segment into AX on its `or bx,bx / je 4bc9 / xchg ax,cx` path, i.e. when the
+  paragraph count is zero; with `0x3E` paragraphs requested it goes through `50CB` instead.
+* `50CB` walks the kernel's own heap registry (`[di+0x06]` chain, count in `[di+0x22]`, then
+  `call 4B48`) and both of its exits leave AX at 0 in this environment.
+
+So the fault is **before** any DOS call we can see: at `cs:0x8733` the guest does
+`mov es,ax` with AX=0 and then `rep movsb` of 64 NE-header bytes into segment 0, which is why the
+IVT afterwards reads `4E 45 05 01` ("NE", version 5.1). The MCB arena is *not* the cause: dumped at
+that moment it is exactly what DOS should hand a program --
+
+```
+0CFF: M owner=0D00 size=0109   (WIN.COM's own block)
+0E09: Z owner=0000 size=91B5   (583 KB free)
+```
+
+-- and the `AH=48h failed` line in the trace is the harmless `BX=FFFF` "how much is there?" probe.
+The remaining suspect is the heap registry `50CB` walks, which is Windows' own structure, not DOS's.
+
+### ARENA.COM: the arena, from inside a guest
+
+Chasing this needs the chain visible on real hardware too, so `tools/arena.asm` builds
+**ARENA.COM** (1408 bytes, same as/ld/objcopy recipe as AUTOBANCH -- see `build/mkbench.ps1`).
+It calls `INT 21h AH=52h`, walks the MCBs itself and prints tag, owner, size and the owner name,
+just like the DOS tools of the era, then says which of the three states it found: broken chain, a
+single block owned by the caller (normal at start-up -- `AH=4Ah` splits the tail off), or several
+blocks with none free (the "a memory manager sees no memory" case).
+
+Writing it exposed two real gaps on our side, both fixed:
+
+* **the MCB owner-name field was never filled.** `arena_setup()` wrote tag/owner/size and left
+  `+8..15` as zeros, so every tool printed `name='........'`. Real DOS writes the program name
+  there and `ARENA` is the proof: now `0CFF Z owner=0D00 size=92BF(586K) name='ARENA   '`.
+* **freeing a block did not clear the name**, so a merged free block kept the old owner's name.
+  `arena_free()` now zeroes `+8..15` with the owner word.
+
+And one piece of pure build rot: **`build.ps1` did not parse at all** (a stray `"` after a closing
+brace in the XMSTEST block left a string unterminated; the parser reported six cascading errors).
+Anyone following the README's build instructions hit a parse error rather than a build. Fixed, plus
+ARENA.COM is now assembled by `build.ps1` and listed by `make_release.ps1`, `build/mk_release.ps1`
+and `tools/stage_usb.ps1`.
+
+Verified: `--itest` 96 passed / 0 failed; Windows 1.01 still reaches the Executive and its
+pointer; 2.03 stops at the same instruction as before (this round changed nothing on that path --
+it explains it).

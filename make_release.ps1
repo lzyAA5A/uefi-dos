@@ -63,6 +63,9 @@ foreach ($p in 'HELLO.COM','TELETYPE.COM','MZEXE.EXE','RUNNER.COM','VRAM.COM','U
 if (Test-Path (Join-Path $Build 'AUTOBANC.COM')) {
     $makeArgs += @('--file', (Join-Path $Build 'AUTOBANC.COM') + '=AUTOBANC.COM')
 }
+if (Test-Path (Join-Path $Build 'ARENA.COM')) {
+    $makeArgs += @('--file', (Join-Path $Build 'ARENA.COM') + '=ARENA.COM')
+}
 # No SHUTDOWN here: the user gets a shell prompt to play with.
 $autoexec = @(
     'ECHO UEFI-DOS - DOS on UEFI, no BIOS, no V86.',

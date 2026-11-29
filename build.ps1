@@ -142,7 +142,24 @@ try {
                 & $Oc '-O' 'binary' '--only-section=.text' $xpe $xcom
                 if ($LASTEXITCODE -ne 0) { throw 'xmstest objcopy failed' }
                 Write-Host "built: $xcom"
-            }"
+            }
+
+            # ARENA.COM -- walks the DOS MCB chain (INT 21h AH=52h) so the
+            # arena a program sees on real hardware can be inspected; same
+            # as/ld/objcopy recipe as the two above.
+            $arSrc = Join-Path $Root 'tools/arena.asm'
+            if (Test-Path $arSrc) {
+                $ao   = Join-Path $Build 'arena.o'
+                $ape  = Join-Path $Build 'arena.pe'
+                $acom = Join-Path $Build 'ARENA.COM'
+                & $As '--32' '-o' $ao $arSrc
+                if ($LASTEXITCODE -ne 0) { throw 'arena assemble failed' }
+                & $Ld '-m' 'i386pe' '-Ttext' '0x100' '--image-base' '0' '-nostdlib' '-o' $ape $ao
+                if ($LASTEXITCODE -ne 0) { throw 'arena link failed' }
+                & $Oc '-O' 'binary' '--only-section=.text' $ape $acom
+                if ($LASTEXITCODE -ne 0) { throw 'arena objcopy failed' }
+                Write-Host "built: $acom"
+            }
         }
     }
 
@@ -220,6 +237,9 @@ try {
         }
         if (Test-Path (Join-Path $Build 'XMSTEST.COM')) {
             $extraFiles += @('--file', "$Build/XMSTEST.COM=XMSTEST.COM")
+        }
+        if (Test-Path (Join-Path $Build 'ARENA.COM')) {
+            $extraFiles += @('--file', "$Build/ARENA.COM=ARENA.COM")
         }
 
         $autoexecLines = @(

@@ -332,6 +332,8 @@ static int arena_free(Emu *e, u16 ds)
         u16 size = emu_rw(e, seg, 3);
         if ((u16)(seg + 1) == ds) {
             emu_ww(e, seg, 1, 0);
+            /* a free block has no owner, so it has no owner name either */
+            for (int i = 0; i < 8; i++) emu_wb(e, seg, (u16)(8 + i), 0);
             /* merge with following blocks while they are free */
             while (emu_rb(e, seg, 0) != (u8)MCB_LAST) {
                 u16 nx = (u16)(seg + 1 + size);

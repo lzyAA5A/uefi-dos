@@ -5912,6 +5912,23 @@ static void arena_setup(Emu *e, u16 psp_seg, u32 image_bytes)
     emu_wb(e, mcb, 0, 'Z');                  /* single block, last in chain */
     emu_ww(e, mcb, 1, psp_seg);              /* owned by this program */
     emu_ww(e, mcb, 3, (u16)((u32)top - (u32)psp_seg - 1u));
+    /* +8 is the owner's name, eight bytes, space padded.  Real DOS fills it
+       and programs have always printed it (ARENA, MEM /DEBUG style tools), so
+       leaving zeros there makes our arena look unlike the one they expect. */
+    {
+        const char *nm = g_prog_path;
+        const char *b = nm;
+        int n = 0;
+        for (int i = 0; nm[i]; i++)
+            if (nm[i] == '\\' || nm[i] == '/' || nm[i] == ':') b = nm + i + 1;
+        for (int i = 0; i < 8; i++) emu_wb(e, mcb, (u16)(8 + i), ' ');
+        while (*b && *b != '.' && n < 8) {
+            char c = *b++;
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            emu_wb(e, mcb, (u16)(8 + n), (u8)c);
+            n++;
+        }
+    }
 }
 
 static int load_program_at_ex(Emu *e, u16 psp_seg, const u8 *img, u32 size, const char *args,

@@ -29,6 +29,20 @@ before our halving and clamping), the device table printed both before and after
 the ten-second probe, a `ps/2 aux:` line, and a verdict that says "counts arrive
 on one axis only" out loud.
 
+1.11.6 fixes what the last round's investigation needed, plus two things it tripped over.  The
+module base mapping every earlier reading of Windows 2.03 used was wrong by 0x6E0 bytes: `cs:0x5CAF`
+lives at file offset `0x638F`, and with that correction the live image and `WIN200.BIN` agree in
+133 of 224288 bytes -- the module loads intact and the emulator corrupts nothing.  The crash is now
+fully explained: the loader asks `5CAF` for a destination segment, the routine returns 0 (its
+"no module yet" path reads `cs:[0x20]`, which is zero in the file itself), and the loader does
+`mov es,ax` and copies 64 bytes of NE header over the interrupt vector table.  The MCB arena is
+proved innocent: dumped at that instant it holds WIN.COM's block plus 583 KB free.
+`tools/arena.asm` builds **ARENA.COM**, which walks that chain itself through `INT 21h AH=52h` the
+way period tools did -- and writing it showed our MCBs never carried the owner's name, so every
+tool printed `name='........'` (`arena_setup()` now fills it, `arena_free()` clears it).  It also
+showed that **`build.ps1` did not parse at all** (a stray quote left a string unterminated): the
+documented build path failed with six cascading parser errors, and now builds clean.
+
 1.11.5 is a diagnostics release for the Windows 2.03 hunt.  Two host knobs were added:
 `UEFIDOS_WATCH_WRITE=<hex linear>[:len]` prints every write into a window of guest memory
 together with the instruction that made it, and `UEFIDOS_FORCE=<hex linear>:<hex word>` keeps
@@ -210,7 +224,7 @@ is the extended-memory probe: version, free block, allocate, move in, move back,
 compare, 32-bit offset, free -- the XMS ABI exercised from inside DOS.  `TYPE B*.TXT` prints the result (TYPE now
 accepts wildcards, because a batch file cannot know today's date).
 
-Version **1.11.5**.  Verified here by: the 8086 + 186/286 + **8087** instruction
+Version **1.11.6**.  Verified here by: the 8086 + 186/286 + **8087** instruction
 suite (96 of 96), the host harness shell, FAT16/32 and dual-case checks, a 1.5 GB
 single-file write/read on a 1.9 GB FAT16 volume, split-file joining, the 8 GB
 extended-memory pool (claimed, 64 MB written and verified, the last 64 KB past
@@ -1200,6 +1214,7 @@ tools/
   make_dos4_test.py  hand-assembles DOS4TEST.COM (DOS 4.0 call surface, 30 checks)
   make_video_test.py hand-assembles CGATEST.COM (mode 4 stripes) and MOUSETST.COM (INT 33h)
   autobanch.asm      autobanch: 8086 benchmark .COM (as/ld/objcopy, see build.ps1)
+  arena.asm          ARENA.COM: walks the DOS memory chain (INT 21h AH=52h)
 make_cgatext.py    hand-assembles CGATEXT.COM (INT 10h text into the CGA bitmap)
   make_tools.py      generates the bundled utilities INFO/CAL/SUM/HEX/CLOCK
   mkfat16.py         sparse FAT16 formatter (32 MB .. 1.9 GB test volumes)
