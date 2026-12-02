@@ -40,6 +40,13 @@ int  plat_mouse_present(void);
 void plat_mouse_report(void);
 /* Per-device diagnostic lines for the shell's MOUSE command. */
 void plat_mouse_detail(void);
+/* CPU identity, live clock and package temperature.  Both return 0 on
+ * success.  plat_cpu_describe() writes an ASCIIZ line; plat_cpu_temp_c10()
+ * yields tenths of a degree C plus TjMax and a source code (0 = no sensor,
+ * 1 = package DTS, 2 = per-core DTS). */
+int  plat_cpu_describe(char *buf, int max);
+int  plat_cpu_temp_c10(int *c10, int *tjmax10, int *src);
+int  plat_cpu_numbers(int *fam, int *mod, int *stp, int *base_mhz, int *cur_mhz);
 void plat_shutdown(void);
 u64  plat_ticks_ms(void);
 void plat_sleep_ms(u32 ms);

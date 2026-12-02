@@ -1505,3 +1505,125 @@ int plat_enum_blockdevs(blockdev *out, int max, char labels[][12])
     if (gBS->FreePool) gBS->FreePool(handles);
     return n;
 }
+
+/* ---- CPU identity, live clock and package temperature --------------------
+ * Read-only and deliberately conservative: CPUID first, and a machine-status
+ * register is only touched when CPUID says the feature exists -- an RDMSR the
+ * CPU does not implement raises #GP, which resets the machine instead of
+ * returning an error. */
+static void cpu_cpuid(u32 leaf, u32 sub, u32 *a, u32 *b, u32 *c, u32 *d)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("cpuid"
+                         : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
+                         : "a"(leaf), "c"(sub));
+#else
+    (void)sub; *a = *b = *c = *d = 0;
+#endif
+}
+static u64 cpu_rdmsr(u32 msr)
+{
+    u32 lo = 0, hi = 0;
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+#endif
+    return ((u64)hi << 32) | lo;
+}
+static int cpu_p32(char *buf, int n, int max, u32 v)
+{
+    char tmp[12];
+    int k = 0, i;
+    if (!v) { if (n < max - 1) buf[n++] = '0'; return n; }
+    while (v && k < 12) { tmp[k++] = (char)('0' + (v % 10u)); v /= 10u; }
+    for (i = k - 1; i >= 0; i--) if (n < max - 1) buf[n++] = tmp[i];
+    return n;
+}
+
+int plat_cpu_describe(char *buf, int max)
+{
+    u32 a = 0, b = 0, c = 0, d = 0, maxleaf, maxext, l6 = 0;
+    char brand[52];
+    u32 fam, mod, st, base = 0, cur = 0, i, n = 0;
+    if (!buf || max < 32) return -1;
+    cpu_cpuid(0, 0, &maxleaf, &b, &c, &d);
+    brand[0] = 0;
+    cpu_cpuid(0x80000000u, 0, &maxext, &b, &c, &d);
+    if (maxext >= 0x80000004u) {
+        u32 leaf, k = 0;
+        for (leaf = 0x80000002u; leaf <= 0x80000004u; leaf++) {
+            cpu_cpuid(leaf, 0, &a, &b, &c, &d);
+            {   u32 w[4]; int j, m;
+                w[0] = a; w[1] = b; w[2] = c; w[3] = d;
+                for (m = 0; m < 4; m++)
+                    for (j = 0; j < 4; j++)
+                        if (k < 48) brand[k++] = (char)((w[m] >> (j * 8)) & 0xFF);
+            }
+        }
+        brand[48] = 0;
+        /* trim leading spaces */
+        for (i = 0; brand[i] == ' '; i++) { }
+        { while (brand[i] && n < (u32)max - 1) buf[n++] = brand[i++]; }
+    } else {
+        for (i = 0; i < 4; i++) if (n < max - 1) buf[n++] = (char)((b >> (i * 8)) & 0xFF);
+        for (i = 0; i < 4; i++) if (n < max - 1) buf[n++] = (char)((d >> (i * 8)) & 0xFF);
+        for (i = 0; i < 4; i++) if (n < max - 1) buf[n++] = (char)((c >> (i * 8)) & 0xFF);
+    }
+    cpu_cpuid(1, 0, &a, &b, &c, &d);
+    fam = (a >> 8) & 0x0Fu;  mod = (a >> 4) & 0x0Fu;  st = a & 0x0Fu;
+    if (fam == 0x0Fu) fam += (a >> 20) & 0xFFu;
+    if (fam == 0x06u || fam == 0x0Fu) mod += ((a >> 16) & 0x0Fu) << 4;
+    if (maxleaf >= 0x16u) { cpu_cpuid(0x16u, 0, &a, &b, &c, &d); base = a & 0xFFFFu; }
+    if (maxleaf >= 0x06u) cpu_cpuid(0x06u, 0, &l6, &b, &c, &d);
+    if (!base) base = (u32)((cpu_rdmsr(0xCEu) >> 8) & 0xFFu) * 100u;
+    { u32 r = (u32)((cpu_rdmsr(0x198u) >> 8) & 0xFFu); if (r) cur = r * 100u; }
+    if (n < max - 1) buf[n++] = ' ';
+    if (n < max - 1) buf[n++] = 'f'; n = (int)cpu_p32(buf, n, max, fam);
+    if (n < max - 1) buf[n++] = '/';
+    if (n < max - 1) buf[n++] = 'm'; n = (int)cpu_p32(buf, n, max, mod);
+    if (n < max - 1) buf[n++] = '/';
+    if (n < max - 1) buf[n++] = 's'; n = (int)cpu_p32(buf, n, max, st);
+    if (n < max - 1) buf[n++] = ' ';
+    n = (int)cpu_p32(buf, n, max, base);
+    if (n < max - 1) buf[n++] = '/';
+    n = (int)cpu_p32(buf, n, max, cur);
+    { const char *tail = " MHz"; int j = 0; while (tail[j] && n < max - 1) buf[n++] = tail[j++]; }
+    buf[n < max ? n : max - 1] = 0;
+    return (int)n;
+}
+
+int plat_cpu_temp_c10(int *c10, int *tjmax10, int *src)
+{
+    u32 a = 0, b = 0, c = 0, d = 0, maxleaf, l6;
+    u32 tj, raw;
+    if (!c10 || !tjmax10 || !src) return -1;
+    cpu_cpuid(0, 0, &maxleaf, &b, &c, &d);
+    if (maxleaf < 6) return -1;
+    cpu_cpuid(6, 0, &l6, &b, &c, &d);
+    if (!(l6 & 1u)) return -1;                       /* no digital thermal sensor */
+    tj = (u32)((cpu_rdmsr(0x1A2u) >> 16) & 0xFFu);   /* TjMax, degrees C */
+    if (!tj) return -1;
+    raw = (u32)((cpu_rdmsr(0x1B1u) >> 16) & 0x7Fu);  /* package DTS offset */
+    *src = 1;
+    if (!raw) { raw = (u32)((cpu_rdmsr(0x19Cu) >> 16) & 0x7Fu); *src = 2; }
+    if (!raw || raw > 100u) return -1;
+    *tjmax10 = (int)(tj * 10u);
+    *c10 = (int)((tj - raw) * 10u);
+    return 0;
+}
+
+int plat_cpu_numbers(int *fam, int *mod, int *stp, int *base_mhz, int *cur_mhz)
+{
+    u32 a = 0, b = 0, c = 0, d = 0, maxleaf, f, m, s, base = 0, cur = 0;
+    if (!fam || !mod || !stp || !base_mhz || !cur_mhz) return -1;
+    cpu_cpuid(0, 0, &maxleaf, &b, &c, &d);
+    cpu_cpuid(1, 0, &a, &b, &c, &d);
+    f = (a >> 8) & 0x0Fu; m = (a >> 4) & 0x0Fu; s = a & 0x0Fu;
+    if (f == 0x0Fu) f += (a >> 20) & 0xFFu;
+    if (f == 0x06u || f == 0x0Fu) m += ((a >> 16) & 0x0Fu) << 4;
+    if (maxleaf >= 0x16u) { cpu_cpuid(0x16u, 0, &a, &b, &c, &d); base = a & 0xFFFFu; }
+    if (!base) base = (u32)((cpu_rdmsr(0xCEu) >> 8) & 0xFFu) * 100u;
+    { u32 r = (u32)((cpu_rdmsr(0x198u) >> 8) & 0xFFu); if (r) cur = r * 100u; }
+    *fam = (int)f; *mod = (int)m; *stp = (int)s;
+    *base_mhz = (int)base; *cur_mhz = (int)cur;
+    return 0;
+}

@@ -2600,9 +2600,10 @@ void int_e0_handler(Emu *e)
         set_ok(e);
         e->ax = 0x5941;                         /* presence signature */
         e->bx = 0x4455;                         /* 'U' 'D' */
-        e->cx = 0x0007;                         /* bit0 64-bit files, bit1
-                                                 * parts, bit2 huge memory */
-        e->dx = 0x0107;                         /* version 1.7 */
+        e->cx = 0x000F;                         /* bit0 64-bit files, bit1
+                                                 * parts, bit2 huge memory,
+                                                 * bit3 CPU clock/temperature */
+        e->dx = 0x0108;                         /* version 1.8 */
         return;
     }
     if ((e->ax >> 8) != 0xFD) {
@@ -2611,6 +2612,40 @@ void int_e0_handler(Emu *e)
     }
 
     switch (fn) {
+    case 0x24: {                                /* CPU identity as numbers */
+        int fam = 0, mod = 0, stp = 0, base = 0, cur = 0;
+        if (plat_cpu_numbers(&fam, &mod, &stp, &base, &cur) != 0) { set_err(e, 1); break; }
+        e->ax = (u16)fam;  e->bx = (u16)mod;  e->cx = (u16)stp;
+        e->dx = (u16)base; e->si = (u16)cur;
+        rc = FAT_OK;
+        break;
+    }
+    case 0x21: {                                /* CPU temperature, tenths of a degree */
+        int c10 = 0, tj = 0, src = 0;
+        if (plat_cpu_temp_c10(&c10, &tj, &src) == 0) {
+            e->ax = (u16)c10;                   /* AX = 0.1 deg C                  */
+            e->dx = (u16)tj;                    /* DX = TjMax, 0.1 deg C           */
+            e->bx = (u16)src;                   /* BX = 0 none, 1 package, 2 core  */
+        } else {
+            set_err(e, 1);                      /* sets AX = code, so after it: */
+            e->ax = 0xFFFF; e->dx = 0; e->bx = 0;
+        }
+        rc = FAT_OK;
+        break;
+    }
+    case 0x22: {                                /* set emulated CPU clock, CX = percent */
+        int want = (int)e->cx;
+        int got = emu_cpu_speed_set(want);
+        e->ax = (u16)got;
+        e->dx = (u16)(got == want ? 0 : 1);     /* DX = 1 when clamped to the host */
+        rc = FAT_OK;
+        break;
+    }
+    case 0x23: {                                /* get emulated CPU clock */
+        e->ax = (u16)emu_cpu_speed_get();
+        rc = FAT_OK;
+        break;
+    }
     case 0x01: {                                /* OPEN */
         char path[DOS_MAX_PATH];
         int flags = (int)emu_rw(e, seg, (u16)(off + BFR_FLAGS));

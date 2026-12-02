@@ -568,3 +568,70 @@ int plat_enum_blockdevs(blockdev *out, int max, char labels[][12])
     }
     return n;
 }
+
+/* ---- CPU identity / temperature (host harness) ---------------------------
+ * The harness runs as a Windows user process: CPUID is fine, RDMSR is not, so
+ * the temperature is reported as unavailable and AUTOBANCH says "n/a". */
+int plat_cpu_describe(char *buf, int max)
+{
+    u32 a = 0, b = 0, c = 0, d = 0, i, n = 0;
+    u64 brand_ok = 0;
+    if (!buf || max < 32) return -1;
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                         : "a"(0), "c"(0));
+    { u32 maxext;
+      __asm__ __volatile__("cpuid" : "=a"(maxext), "=b"(b), "=c"(c), "=d"(d)
+                           : "a"(0x80000000u), "c"(0));
+      if (maxext >= 0x80000004u) {
+          u32 leaf;
+          for (leaf = 0x80000002u; leaf <= 0x80000004u; leaf++) {
+              __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                                   : "a"(leaf), "c"(0));
+              { u32 w[4]; int j, m; w[0] = a; w[1] = b; w[2] = c; w[3] = d;
+                for (m = 0; m < 4; m++) for (j = 0; j < 4; j++)
+                    if (n < (u32)max - 1) buf[n++] = (char)((w[m] >> (j * 8)) & 0xFF); }
+          }
+          brand_ok = 1;
+      }
+    }
+    if (brand_ok) {
+        u32 k = 0; while (k < n && buf[k] == ' ') k++;
+        if (k) { for (i = 0; i + k < n; i++) buf[i] = buf[i + k]; n -= k; }
+    } else {
+        __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                             : "a"(0), "c"(0));
+        for (i = 0; i < 4; i++) if (n < (u32)max - 1) buf[n++] = (char)((b >> (i * 8)) & 0xFF);
+        for (i = 0; i < 4; i++) if (n < (u32)max - 1) buf[n++] = (char)((d >> (i * 8)) & 0xFF);
+        for (i = 0; i < 4; i++) if (n < (u32)max - 1) buf[n++] = (char)((c >> (i * 8)) & 0xFF);
+    }
+#else
+    { const char *h = "unknown cpu"; for (i = 0; h[i] && n < (u32)max - 1; i++) buf[n++] = h[i]; }
+#endif
+    buf[n] = 0;
+    return (int)n;
+}
+int plat_cpu_temp_c10(int *c10, int *tjmax10, int *src)
+{
+    if (c10) *c10 = 0;
+    if (tjmax10) *tjmax10 = 0;
+    if (src) *src = 0;
+    return -1;                       /* RDMSR needs ring 0: not available here */
+}
+
+int plat_cpu_numbers(int *fam, int *mod, int *stp, int *base_mhz, int *cur_mhz)
+{
+    u32 a = 0, b = 0, c = 0, d = 0, f, m, s;
+    if (!fam || !mod || !stp || !base_mhz || !cur_mhz) return -1;
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+#else
+    a = 0;
+#endif
+    f = (a >> 8) & 0x0Fu; m = (a >> 4) & 0x0Fu; s = a & 0x0Fu;
+    if (f == 0x0Fu) f += (a >> 20) & 0xFFu;
+    if (f == 0x06u || f == 0x0Fu) m += ((a >> 16) & 0x0Fu) << 4;
+    *fam = (int)f; *mod = (int)m; *stp = (int)s;
+    *base_mhz = 0; *cur_mhz = 0;
+    return 0;
+}

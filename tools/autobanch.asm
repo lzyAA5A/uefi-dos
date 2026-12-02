@@ -99,6 +99,9 @@ _start:
         call    puts
         call    crlf
 
+        /* ---------------- CPU: identity, clock, temperature ---------------- */
+        call    cpu_block
+
         /* ---------------- environment ---------------- */
         mov     dx, offset msg_dosver
         call    puts
@@ -387,6 +390,9 @@ bench_tail:
         mov     ah, 0x41
         int     0x21
 
+        mov     dx, offset msg_temp_a
+        call    temp_show
+
         mov     dx, offset msg_rule
         call    puts
         mov     dx, offset msg_total
@@ -516,6 +522,128 @@ el_quarter:
         ret
 
 /* report: DX:AX = operations per second for the test just finished */
+/* ---------------- CPU identity / clock / temperature ----------------
+ * INT E0h is UEFI-DOS' own extended-service vector: AL=20h fills ES:DI with an
+ * ASCIIZ CPU description, AL=21h returns the package temperature in tenths of
+ * a degree C (DX = TjMax), AL=23h returns the emulated CPU clock percentage. */
+cpu_block:
+        mov     ax, 0xFD00
+        int     0xE0
+        cmp     ax, 0x5941
+        jne     .noapi
+
+        mov     ax, 0xFD24
+        int     0xE0
+        mov     [g_fam], ax
+        mov     [g_mod], bx
+        mov     [g_stp], cx
+        mov     [g_base], dx
+        mov     [g_cur], si
+        mov     dx, offset msg_cpu
+        call    puts
+        mov     al, 'f'
+        call    put_ch
+        mov     ax, [g_fam]
+        call    put_u16
+        mov     dx, offset msg_slash_m
+        call    puts
+        mov     ax, [g_mod]
+        call    put_u16
+        mov     dx, offset msg_slash_s
+        call    puts
+        mov     ax, [g_stp]
+        call    put_u16
+        mov     dx, offset msg_mhz
+        call    puts
+        mov     ax, [g_base]
+        call    put_u16
+        mov     al, '/'
+        call    put_ch
+        mov     ax, [g_cur]
+        call    put_u16
+        mov     dx, offset msg_mhz2
+        call    puts
+        call    crlf
+
+        mov     ax, 0xFD23
+        int     0xE0
+        push    ax
+        mov     dx, offset msg_clock
+        call    puts
+        pop     ax
+        call    put_u16
+        mov     dx, offset msg_pct
+        call    puts
+        call    crlf
+
+        mov     dx, offset msg_temp_b
+        call    temp_show
+        ret
+.noapi:
+        mov     dx, offset msg_nocpu
+        call    puts
+        call    crlf
+        ret
+
+/* print the ASCIIZ string at DS:SI through put_ch (so it lands in the report) */
+puts_cstr:
+        lodsb
+        or      al, al
+        jz      .done
+        call    put_ch
+        jmp     puts_cstr
+.done:
+        ret
+
+/* DX = text label; prints "<label> 65.0 C  (Tj 100.0 C)" or an n/a line */
+temp_show:
+        push    dx
+        mov     ax, 0xFD21
+        int     0xE0
+        mov     [g_tj], dx
+        pop     dx
+        push    ax
+        call    puts
+        pop     ax
+        cmp     ax, 0xFFFF
+        je      .na
+        call    put_c10
+        mov     dx, offset msg_tj
+        call    puts
+        mov     ax, [g_tj]
+        call    put_c10
+        mov     dx, offset msg_rp
+        call    puts
+        call    crlf
+        ret
+.na:
+        mov     dx, offset msg_na
+        call    puts
+        call    crlf
+        ret
+
+/* AX = tenths of a degree -> "65.0 C" */
+put_c10:
+        push    bx
+        push    cx
+        push    dx
+        xor     dx, dx
+        mov     cx, 10
+        div     cx
+        push    dx
+        call    put_u16
+        mov     al, '.'
+        call    put_ch
+        pop     ax
+        add     al, '0'
+        call    put_ch
+        mov     dx, offset msg_c
+        call    puts
+        pop     dx
+        pop     cx
+        pop     bx
+        ret
+
 report:
         cmp     byte ptr [g_timeout], 0
         je      .r_ok
@@ -1137,3 +1265,29 @@ sort_tmpl:      .space SORT_N*2
 mat_a:          .space 128
 mat_b:          .space 128
 mat_c:          .space 128
+
+/* CPU section data */
+g_tj:           .word 0
+g_len:          .word 0
+g_fam:          .word 0
+g_mod:          .word 0
+g_stp:          .word 0
+g_base:         .word 0
+g_cur:          .word 0
+cpu_buf:        .space 128
+msg_cpu:        .ascii "CPU ................. $"
+msg_slash_m:    .ascii "/m$"
+msg_slash_s:    .ascii "/s$"
+msg_mhz:        .ascii "  (base)$" 
+msg_mhz2:       .ascii " MHz  (current)$"
+msg_clock:      .ascii "CPU clock ........... $"
+msg_pct:        .ascii " % of host speed$"
+msg_temp_b:     .ascii "Temperature (before)  $"
+msg_temp_a:     .ascii "Temperature (after)   $"
+msg_tj:         .ascii "  (Tj $"
+msg_c:          .ascii " C$"
+msg_rp:         .ascii ")$"
+msg_na:         .ascii "n/a -- no thermal sensor reachable here$"
+msg_lb:         .ascii "  [len $"
+msg_rb:         .ascii "]$"
+msg_nocpu:      .ascii "CPU info: INT E0h extended services not present$"

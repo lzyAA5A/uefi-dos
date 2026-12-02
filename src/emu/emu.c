@@ -1352,6 +1352,49 @@ u8 emu_rb32(Emu *e, u16 seg, u32 off)
 #ifdef UEFIDOS_HOST
 static void wwatch(Emu *e, u32 a, u8 v);     /* defined below; both write paths use it */
 #endif
+
+/* ---- emulated CPU clock control -----------------------------------------
+ * The guest sees a CPU that runs as fast as the host interpreter allows.  A
+ * program can ask for less (a "clock" knob, the mirror image of overclocking)
+ * through INT E0h AL=22h; asking for more than 100 is clamped, because the
+ * hardware ceiling is the host itself.  Throttling works by measuring the
+ * free-running rate once and then sleeping off the excess. */
+static int g_cpu_speed_pct = 100;
+static u64 g_thr_steps;                 /* baseline step count            */
+static u32 g_thr_ms;                    /* baseline host milliseconds     */
+static u32 g_thr_ppm;                   /* measured steps per millisecond */
+
+int emu_cpu_speed_set(int pct)
+{
+    if (pct < 5) pct = 5;
+    if (pct > 100) pct = 100;           /* the host is the ceiling */
+    g_cpu_speed_pct = pct;
+    g_thr_ms = 0;                        /* re-baseline on the next tick */
+    return g_cpu_speed_pct;
+}
+int emu_cpu_speed_get(void) { return g_cpu_speed_pct; }
+
+static void cpu_throttle(u64 steps, u32 now_ms)
+{
+    if (!g_thr_ms) { g_thr_steps = steps; g_thr_ms = now_ms ? now_ms : 1; return; }
+    u32 dms = now_ms - g_thr_ms;
+    if (dms < 20) return;
+    u64 dsteps = steps - g_thr_steps;
+    u32 ppm = (u32)(dsteps / dms);
+    if (ppm) g_thr_ppm = ppm;            /* only trusted at full speed... */
+    if (g_cpu_speed_pct >= 100 || !g_thr_ppm) {
+        g_thr_steps = steps; g_thr_ms = now_ms; return;
+    }
+    u64 allow = (u64)dms * g_thr_ppm / 100ull * (u64)g_cpu_speed_pct / 100ull;
+    if (dsteps > allow) {
+        u64 excess_ms = (dsteps - allow) * 1000ull / (u64)g_thr_ppm;
+        if (excess_ms > 50) excess_ms = 50;
+        if (excess_ms) plat_sleep_ms((u32)excess_ms);
+        g_thr_steps = steps; g_thr_ms = plat_ticks_ms() & 0xFFFFFFFFu;
+    } else if (dsteps < allow / 2) {
+        g_thr_steps = steps; g_thr_ms = now_ms;
+    }
+}
 void emu_wb32(Emu *e, u16 seg, u32 off, u8 v)
 {
     u32 a = lin_of(e, seg, off, 1);
@@ -6619,6 +6662,7 @@ int emu_run(Emu *e)
                     plat_pump_events();
                 }
                 timer_pace(total, now);
+                cpu_throttle(total, (u32)now);
                 pit_sample((u32)now);
 #ifdef UEFIDOS_HOST
                 force_cell(e);

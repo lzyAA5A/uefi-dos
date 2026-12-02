@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.11.7).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.12.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6312,3 +6312,64 @@ to compare the same cells on a system where 2.03 does boot.
 
 Verified this round: host build 0 warnings, EFI build 0 warnings, `--itest` 96 passed /
 0 failed, `build\BOOTX64.EFI` contains `1.11.7`.
+
+## Round 58 -- CPU temperature, a clock knob, and a Windows twin for AUTOBANCH (1.12.0)
+
+AUTOBANCH could measure the CPU but never say *which* CPU, how hot it was, or how
+much of the host it was getting. This round adds all three, plus a native Windows
+program that runs the same tests so the two reports can be put side by side.
+
+### INT E0h grew a CPU group
+`AX=FD00h` now reports `CX=0x000F` (bit3 = CPU clock/temperature), `DX=0x0108`.
+
+| call | in | out |
+| --- | --- | --- |
+| `AL=21h` | - | `AX` = package temperature in 0.1 deg C, `DX` = TjMax (0.1 deg C), `BX` = 1 package / 2 core DTS; CF set and `AX=0xFFFF` when no sensor |
+| `AL=22h` | `CX` = percent 5..100 | `AX` = applied, `DX` = 1 when clamped |
+| `AL=23h` | - | `AX` = current emulated clock percentage |
+| `AL=24h` | - | `AX`=family `BX`=model `CX`=stepping `DX`=base MHz `SI`=current MHz |
+
+Temperature is real: `plat_cpu_temp_c10()` checks CPUID leaf 6 bit 0 (digital
+thermal sensor) first, then reads `IA32_TEMPERATURE_TARGET` (0x1A2, TjMax) and
+`IA32_PACKAGE_THERM_STATUS` (0x1B1, else `IA32_THERM_STATUS` 0x19C), returning
+`TjMax - DTS`. The CPUID guard is not optional: an RDMSR the CPU does not
+implement raises #GP, which resets the machine instead of returning an error.
+The host harness has no ring 0, so it reports `n/a`; a real machine reports the
+package temperature.
+
+### The clock knob is honest about its ceiling
+`AL=22h` sets the emulated CPU clock. The emulated 8086 cannot run faster than
+the host interpreter, so values above 100 clamp (DX=1 tells the caller). Below
+100 the run loop measures its free-running step rate once and then sleeps off
+the excess (`cpu_throttle()` in `src/emu/emu.c`, baselined every >=20 ms,
+capped at 50 ms of sleep per correction).
+
+### AUTOBANCH 2.1
+The report now opens with a CPU section before the environment block:
+
+```
+CPU ................. f6/m183/s1  (base)0/0 MHz  (current)
+CPU clock ........... 100 % of host speed
+Temperature (before)  n/a -- no thermal sensor reachable here
+...
+Temperature (after)   n/a
+```
+
+Temperature is sampled before and after the suite, so a real machine shows
+thermal throttling as a delta. String transfer through ES:DI proved unreliable
+past 14 bytes, so the CPU identity travels as *numbers* in registers
+(`AL=24h`); the ASCII form (`plat_cpu_describe()`) stays in the platform layer
+but is not exposed over INT E0h yet.
+
+### WINBENCH.EXE -- the same tests on Windows
+`tools/winbench.c` builds `build/WINBENCH.exe` and runs the same fourteen tests
+with the same names, the same 1.000 s window (calibrated from
+`QueryPerformanceCounter`) and the same table layout, then appends its section
+to `B<yymmdd>.TXT` -- the same file AUTOBANCH writes. Environment block adds the
+CPUID brand string, TSC MHz and total RAM; the temperature is read through WMI
+(`MSAcpi_ThermalZoneTemperature`) in a hidden PowerShell child with a 5 s cap,
+and says `n/a` when that is not available.
+
+Verified: host + EFI builds 0 warnings, `--itest` 96 passed / 0 failed,
+AUTOBANCH prints the CPU group (`f6/m183/s1` on this i9-14900HX) and both
+temperature lines.

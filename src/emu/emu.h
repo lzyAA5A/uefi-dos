@@ -212,6 +212,11 @@ int  emu_init(Emu *e);
 void emu_free(Emu *e);
 int  emu_load_program(Emu *e, u16 psp_seg, const u8 *img, u32 size, const char *argline);
 int  emu_exec_program(Emu *e, const char *prog, const char *args);
+/* Emulated-CPU clock control (the guest-facing "overclock" knob).  The
+ * emulated 8086 cannot run faster than the host interpreter, so values above
+ * 100 are clamped; below 100 the run loop throttles itself with sleeps. */
+int  emu_cpu_speed_set(int pct);
+int  emu_cpu_speed_get(void);
 /* tail128: the caller's 128-byte command-tail buffer (PSP:0080h..00FFh) to be
  * copied verbatim into the child PSP, or NULL to synthesise one from args. */
 int  emu_exec_program_ex(Emu *e, const char *prog, const char *args, const u8 *tail128);

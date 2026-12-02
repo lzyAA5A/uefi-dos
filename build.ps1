@@ -238,7 +238,8 @@ try {
         if (Test-Path (Join-Path $Build 'XMSTEST.COM')) {
             $extraFiles += @('--file', "$Build/XMSTEST.COM=XMSTEST.COM")
         }
-        if (Test-Path (Join-Path $Build 'ARENA.COM')) {
+        if (Test-Path (Join-Path $Build 'WINBENCH.EXE')) { $extraFiles += 'WINBENCH.EXE' }
+if (Test-Path (Join-Path $Build 'ARENA.COM')) {
             $extraFiles += @('--file', "$Build/ARENA.COM=ARENA.COM")
         }
 
