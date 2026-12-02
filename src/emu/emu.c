@@ -1349,11 +1349,17 @@ u8 emu_rb32(Emu *e, u16 seg, u32 off)
     if (noram_lin(e, a)) return 0xFF;
     return e->mem[a];
 }
+#ifdef UEFIDOS_HOST
+static void wwatch(Emu *e, u32 a, u8 v);     /* defined below; both write paths use it */
+#endif
 void emu_wb32(Emu *e, u16 seg, u32 off, u8 v)
 {
     u32 a = lin_of(e, seg, off, 1);
     if (e->pm_fault) return;
     if (noram_lin(e, a)) return;             /* ROM / absent RAM: write dropped */
+#ifdef UEFIDOS_HOST
+    wwatch(e, a, v);                         /* 32-bit-offset stores are guest stores too */
+#endif
     watch_write(e, a, v);
     e->mem[a] = v;
     if (e->gfx_w) video_mark_addr(e, a);

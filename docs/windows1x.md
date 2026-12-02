@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.11.6).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.11.7).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6256,3 +6256,59 @@ and `tools/stage_usb.ps1`.
 Verified: `--itest` 96 passed / 0 failed; Windows 1.01 still reaches the Executive and its
 pointer; 2.03 stops at the same instruction as before (this round changed nothing on that path --
 it explains it).
+
+## Round 57 -- 2.03's loader: the free hole is 27 paragraphs (1.11.7)
+
+Round 56 ended with the module loader `0E68:86E7` getting AX=0 back, so `mov es,ax` put
+ES=0 and a 64-byte copy of the NE header landed on the interrupt vector table. This round
+found *why* the allocator says no, and what the run looks like once it says yes.
+
+### The walk, instruction by instruction
+`50CB` is the allocator. DS=0x9FA1 (the module data segment, `cs:[0x12]`), DI=0, SI = request-1:
+
+```
+5108  mov cx,[di+0x22]        ; number of hole descriptors = 1
+510d  mov es,[di+0x06]        ; first hole = 0x0E1A
+5110  mov es,es:[di+0x0e]     ; follow -> 0x0E1C
+5114  cmp si,es:[di+0x03]     ; request 0x3F paragraphs vs hole size 0x001B
+5118  jbe 511f                ; 63 > 27 -- falls through
+511a  loop 5110
+511c  jmp 5298                ; "no space": AX = 0
+```
+
+The chain as it exists in memory: `9FA1+6 = 0E1A -> 0E1C (size 0x001B = 27 paragraphs)
+-> 9FBE -> FFFF`. The module needs 63 paragraphs; Windows' own free list offers 27.
+
+### The decisive experiment
+`UEFIDOS_FORCE=E1C3:5A46` (the hole size at linear 0xE1C3) for a single run:
+
+- `0E68:8730` returns `AX=0E1D`; `8733 mov es,ax` -> ES=0E1D; `873C rep movsb` copies the
+  NE header to `0E1D:0` **instead of `0000:0`**;
+- the `[halt] segment trap at FF01:28C3` disappears entirely;
+- the run then reaches the step limit at `5D22:CBE6` (20M steps) and later at `5D22:01EE`
+  (90M steps) -- i.e. 2.03 is executing code in a freshly loaded segment 0x5D22.
+
+So the IVT wipe was never a DOS bug: it is the visible symptom of "the module loader could
+not get 63 paragraphs". Forcing the count `[9FA1+0x22]` to 3 instead walks past 0E1C to the
+sentinel 9FBE and then FFFF and still finds nothing large, so the free list itself is wrong,
+not merely the count. The FORCE value is a probe, not a fix: with a bogus 0x5A46-paragraph
+hole the kernel later spins in 5D22 over a corrupt heap.
+
+### Real bug fixed: the write watch only covered one store path
+`UEFIDOS_WATCH_WRITE` was hooked into `emu_wb` only, while the 32-bit-offset store path
+`emu_wb32` -- the one most of the CPU decoder uses -- bypassed it. Every earlier
+"nobody ever writes this cell" reading was therefore worthless. `src/emu/emu.c` now calls
+`wwatch(e, a, v)` from both paths (forward declaration above `emu_wb32`). Re-running the
+watch across the module data segment (`9FA10:48`) shows exactly one writer: `0E68:983F`,
+64 zero-writes = Windows' own BSS clear. Nothing writes the non-zero hole descriptors.
+
+### Open questions for the next round
+Who fills `[9FA1+6]`, `[9FA1+0x20]`, `[9FA1+0x22]`, and why does the free list hold a single
+27-paragraph hole when the child block is 0x91B5 paragraphs (`PSP+2 = 0x9FC0`)? Tools now
+available: `UEFIDOS_WATCH_WRITE` on the node fields (both store paths watched), and a
+reference run on the bootable MS-DOS 5 floppy at
+`F:\1231\_tmp\msdos5\Microsoft MS-DOS 5 Single Disk Version (3.5-1.44mb)\disk01.img`
+to compare the same cells on a system where 2.03 does boot.
+
+Verified this round: host build 0 warnings, EFI build 0 warnings, `--itest` 96 passed /
+0 failed, `build\BOOTX64.EFI` contains `1.11.7`.

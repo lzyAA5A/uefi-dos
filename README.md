@@ -29,6 +29,8 @@ before our halving and clamping), the device table printed both before and after
 the ten-second probe, a `ps/2 aux:` line, and a verdict that says "counts arrive
 on one axis only" out loud.
 
+1.11.7 is a diagnostic round: it explains why Windows 2.03's loader refuses to load its own kernel. Windows' heap allocator walks a free-hole chain `9FA1+6 -> 0E1A -> 0E1C -> 9FBE -> FFFF` whose only real hole is **27 paragraphs**, while the module asks for **63**; `mov es,ax` then gets AX=0 and a 64-byte copy of the NE header lands on the interrupt vector table. Forcing that one hole size to 0x5A46 for a single run returns a real segment (AX=0E1D), the header lands at `0E1D:0`, and the segment trap disappears -- 2.03 then runs tens of millions of steps inside a freshly loaded segment. Also fixed: `UEFIDOS_WATCH_WRITE` only watched `emu_wb`, so the 32-bit store path `emu_wb32` was invisible and every earlier "nothing writes here" conclusion was wrong; both paths are watched now, and the module data segment turns out to have exactly one writer (`0E68:983F`, Windows' own BSS clear).
+
 1.11.6 fixes what the last round's investigation needed, plus two things it tripped over.  The
 module base mapping every earlier reading of Windows 2.03 used was wrong by 0x6E0 bytes: `cs:0x5CAF`
 lives at file offset `0x638F`, and with that correction the live image and `WIN200.BIN` agree in
@@ -224,7 +226,7 @@ is the extended-memory probe: version, free block, allocate, move in, move back,
 compare, 32-bit offset, free -- the XMS ABI exercised from inside DOS.  `TYPE B*.TXT` prints the result (TYPE now
 accepts wildcards, because a batch file cannot know today's date).
 
-Version **1.11.6**.  Verified here by: the 8086 + 186/286 + **8087** instruction
+Version **1.11.7**.  Verified here by: the 8086 + 186/286 + **8087** instruction
 suite (96 of 96), the host harness shell, FAT16/32 and dual-case checks, a 1.5 GB
 single-file write/read on a 1.9 GB FAT16 volume, split-file joining, the 8 GB
 extended-memory pool (claimed, 64 MB written and verified, the last 64 KB past
