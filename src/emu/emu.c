@@ -1376,6 +1376,10 @@ int emu_cpu_speed_get(void) { return g_cpu_speed_pct; }
 
 static void cpu_throttle(u64 steps, u32 now_ms)
 {
+    /* At full speed the emulator must behave exactly as if this never
+     * existed: the pacing tick also drives the mouse pump, and any extra work
+     * or clock read here perturbs the pointer. */
+    if (g_cpu_speed_pct >= 100) { g_thr_ms = 0; return; }
     if (!g_thr_ms) { g_thr_steps = steps; g_thr_ms = now_ms ? now_ms : 1; return; }
     u32 dms = now_ms - g_thr_ms;
     if (dms < 20) return;
