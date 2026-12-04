@@ -7116,6 +7116,13 @@ int emu_exec_program_ex(Emu *e, const char *prog, const char *args, const u8 *ta
     g_dos.psp_seg = s_psp;
     memcpy(g_dos.handles, s_handles, sizeof(s_handles));
     g_exec_depth--;
+    /* A program can exit while the real display is still in a graphics mode:
+     * Windows 1.x leaves its display driver set, and AUTOBANCH's last graphics
+     * test leaves mode 13h behind.  Nobody else puts the panel back -- the
+     * parent shell's own gfx_w was never set -- so the shell then paints its
+     * 80x25 text into that little picture.  Restore the boot console mode here,
+     * once, at the boundary. */
+    plat_video_text();
     return code;
 }
 
