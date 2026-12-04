@@ -58,7 +58,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.12.2 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.13.0 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
@@ -316,3 +316,10 @@ Set-Content -Path "$stage\README.TXT" -Value $readme -Encoding Ascii
 
 $files = Get-ChildItem $stage -Recurse -File
 "staged total: $($files.Count) files, " + [math]::Round((($files | Measure-Object Length -Sum).Sum / 1MB), 2) + " MB"
+
+# The benchmark batch lives in toolsench.bat so it can grow without editing
+# this script; copy it over whatever we staged above.
+$benchSrc = Join-Path $PSScriptRoot '..\tools\bench.bat'
+if (Test-Path $benchSrc) {
+    Copy-Item $benchSrc (Join-Path $PSScriptRoot 'usb\BENCH.BAT') -Force
+}

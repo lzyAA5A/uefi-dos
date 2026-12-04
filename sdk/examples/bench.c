@@ -101,14 +101,32 @@ static void outu(u64 v)
     while (n) outc(b[--n]);
 }
 
-static void field(const char *label, u64 v, const char *unit)
+/* label, dotted out to 22 columns, one space -- the report's row format */
+static void label_pad(const char *label)
 {
     int n = 0;
     while (label[n]) n++;
     outs(label);
     while (n++ < 22) outc('.');
     outc(' ');
+}
+
+static void field(const char *label, u64 v, const char *unit)
+{
+    label_pad(label);
     outu(v);
+    outs(unit);
+    outs("\n");
+}
+
+/* same row, but the figure carries one decimal place (tenths of a unit) */
+static void field_fx(const char *label, int tenths, const char *unit)
+{
+    if (tenths < 0) tenths = 0;
+    label_pad(label);
+    outu((u64)(tenths / 10));
+    outc('.');
+    outu((u64)(tenths % 10));
     outs(unit);
     outs("\n");
 }
@@ -141,6 +159,17 @@ static unsigned short sortbuf[1024];
 static unsigned short sortwork[1024];
 static unsigned int mat_a[32 * 32], mat_b[32 * 32], mat_c[32 * 32];
 static volatile u64 sink;
+
+/* MEMORY section: exactly 2 MB of static blocks (no malloc anywhere).
+ * mem_a is the fill/copy/read/scan target, mem_b the copy source and the
+ * shuffle table the pointer-chase ring is built from. */
+#define MEMB (1024u * 1024u)            /* one megabyte, in bytes */
+#define MEMQ (MEMB / 8u)                /* qwords in one megabyte */
+
+static u64 mem_a[MEMQ];
+static u64 mem_b[MEMQ];
+static u64 chase_hops;                  /* hops completed in the latency window */
+static u64 chase_ticks;                 /* TSC ticks that window lasted */
 
 /* ------------------------------------------------------------------ */
 /* tests: each fills cnt with the work done in one second              */
@@ -357,6 +386,208 @@ static u64 bench_mat(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* sin/cos without libm: Taylor series, hand range reduction           */
+/* ------------------------------------------------------------------ */
+#define PI_D 3.14159265358979323846
+
+/* fold an angle into [-pi, pi] by subtracting whole turns */
+static double wrap_pi(double x)
+{
+    while (x > PI_D) x -= 2.0 * PI_D;
+    while (x < -PI_D) x += 2.0 * PI_D;
+    return x;
+}
+
+static double dsin(double x)
+{
+    double x2 = x * x, term = x, sum = x;
+    int i;
+    for (i = 1; i <= 9; i++) {
+        term = -term * x2 / (double)((2 * i) * (2 * i + 1));
+        sum += term;
+    }
+    return sum;
+}
+
+static double dcos(double x)
+{
+    double x2 = x * x, term = 1.0, sum = 1.0;
+    int i;
+    for (i = 1; i <= 9; i++) {
+        term = -term * x2 / (double)((2 * i - 1) * (2 * i));
+        sum += term;
+    }
+    return sum;
+}
+
+/* one unit = one (sin + cos) pair on an angle that always needs reducing */
+static u64 bench_sincos(void)
+{
+    double x = 0.5, acc = 0.0;
+    u64 cnt = 0, t0 = rdtsc();
+    for (;;) {
+        int i;
+        for (i = 0; i < 64; i++) {
+            x = wrap_pi(x + 12.566370614359172);   /* +4*pi: not in range */
+            acc += dsin(x) * dcos(x);
+            cnt++;
+        }
+        if (acc > 1e9 || acc < -1e9) acc = 0.0;
+        if (rdtsc() - t0 >= tsc_per_sec) break;
+    }
+    sink = (u64)(acc < 0 ? -acc : acc);
+    return cnt;
+}
+
+/* memchr-style scan of 1 MB for 0xFE: never present, so no early exit */
+static u64 bench_scan(void)
+{
+    unsigned char *pb = (unsigned char *)mem_a;
+    u64 total = 0, t0;
+    u32 i;
+    for (i = 0; i < MEMB; i++) pb[i] = 0;
+    t0 = rdtsc();
+    for (;;) {
+        volatile unsigned char *p = (volatile unsigned char *)mem_a;
+        u32 k;
+        for (k = 0; k < MEMB; k++) {
+            if (p[k] == 0xFE) { sink = (u64)k; break; }
+        }
+        total += (u64)MEMB;
+        if (rdtsc() - t0 >= tsc_per_sec) break;
+    }
+    return total >> 20;                    /* MB/s */
+}
+
+/* ------------------------------------------------------------------ */
+/* memory bandwidth: one TSC-timed second per block size               */
+/* ------------------------------------------------------------------ */
+static u64 bench_mfill(u32 bytes)
+{
+    u32 q = bytes >> 3;
+    u64 total = 0, t0 = rdtsc();
+    for (;;) {
+        volatile u64 *d = mem_a;
+        u32 i;
+        for (i = 0; i < q; i++) d[i] = 0x0123456789ABCDEFull;
+        total += (u64)bytes;
+        if (rdtsc() - t0 >= tsc_per_sec) break;
+    }
+    return total >> 20;
+}
+
+static u64 bench_mcopy(u32 bytes)
+{
+    u32 q = bytes >> 3;
+    u64 total = 0, t0 = rdtsc();
+    for (;;) {
+        volatile u64 *d = mem_b;
+        const volatile u64 *s = mem_a;
+        u32 i;
+        for (i = 0; i < q; i++) d[i] = s[i];
+        total += (u64)bytes;
+        if (rdtsc() - t0 >= tsc_per_sec) break;
+    }
+    return total >> 20;
+}
+
+static u64 bench_mread(u32 bytes)
+{
+    u32 q = bytes >> 3;
+    u64 total = 0, acc = 0, t0 = rdtsc();
+    for (;;) {
+        volatile u64 *s = mem_a;
+        u32 i;
+        for (i = 0; i < q; i++) acc += s[i];
+        total += (u64)bytes;
+        if (rdtsc() - t0 >= tsc_per_sec) break;
+    }
+    sink = acc;                            /* keeps the loads real */
+    return total >> 20;
+}
+
+/* every 64th qword across 1 MB; the rate counts the region traversed */
+static u64 bench_strided(void)
+{
+    u64 total = 0, acc = 0, t0 = rdtsc();
+    for (;;) {
+        volatile u64 *s = mem_a;
+        u32 i;
+        for (i = 0; i < MEMQ; i += 64u) acc += s[i];
+        total += (u64)MEMB;
+        if (rdtsc() - t0 >= tsc_per_sec) break;
+    }
+    sink = acc;
+    return total >> 20;
+}
+
+/* u64 -> double with 32-bit chunks: i386 has no __floatundidf under -nostdlib */
+static double u64tod(u64 v)
+{
+    u32 hi = (u32)(v >> 32), lo = (u32)v;
+    double d = 0.0;
+    int i;
+    for (i = 31; i >= 0; i--) d = d * 2.0 + (double)((int)((hi >> i) & 1u));
+    for (i = 31; i >= 0; i--) d = d * 2.0 + (double)((int)((lo >> i) & 1u));
+    return d;
+}
+
+/* Pointer chase: shuffle 0..MEMQ-1 with a deterministic LCG (Fisher-Yates),
+ * link that permutation into a single ring over the 1 MB in mem_a, then walk
+ * it until one TSC second has gone.  Each hop is a dependent load. */
+static void bench_chase(void)
+{
+    u32 n = MEMQ, i;
+    u64 x = 1, hops = 0, idx = 0, t0, t1;
+
+    for (i = 0; i < n; i++) mem_b[i] = (u64)i;
+    for (i = n - 1; i > 0; i--) {
+        u64 t;
+        u32 j;
+        x = x * 6364136223846793005ull + 1442695040888963407ull;
+        j = (u32)(x >> 33) % (i + 1u);     /* 32-bit modulo: no __umoddi3 */
+        t = mem_b[i]; mem_b[i] = mem_b[j]; mem_b[j] = t;
+    }
+    for (i = 0; i + 1u < n; i++)
+        mem_a[(u32)mem_b[i]] = mem_b[i + 1u];
+    mem_a[(u32)mem_b[n - 1u]] = mem_b[0];
+
+    t0 = rdtsc();
+    for (;;) {
+        volatile u64 *ring = mem_a;
+        int k;
+        for (k = 0; k < 64; k++) idx = ring[idx];
+        hops += 64;
+        if (rdtsc() - t0 >= tsc_per_sec) break;
+    }
+    t1 = rdtsc();
+    chase_ticks = t1 - t0;
+    chase_hops = hops;
+    sink = idx;
+}
+
+static u64 mem_row_fill(const char *label, u32 bytes)
+{
+    u64 v = bench_mfill(bytes);
+    field(label, v, " MB/s");
+    return v;
+}
+
+static u64 mem_row_copy(const char *label, u32 bytes)
+{
+    u64 v = bench_mcopy(bytes);
+    field(label, v, " MB/s");
+    return v;
+}
+
+static u64 mem_row_read(const char *label, u32 bytes)
+{
+    u64 v = bench_mread(bytes);
+    field(label, v, " MB/s");
+    return v;
+}
+
+/* ------------------------------------------------------------------ */
 
 int uefidos_main(const uefidos_exports *api, const char *args)
 {
@@ -455,6 +686,37 @@ int uefidos_main(const uefidos_exports *api, const char *args)
     field("Insertion sort 1024", bench_sort(), " /s");
     field("CRC32 over 4 KB", bench_crc(), " KB/s");
     field("Matmul 32x32 (MACs)", bench_mat(), " /s");
+    field("FPU sin/cos chain", bench_sincos(), " /s");
+    field("memchr-style scan", bench_scan(), " MB/s");
+
+    /* ---------------- MEMORY ---------------- */
+    outs("--------------------------------------------------------\n");
+    outs("MEMORY\n");
+    outs("--------------------------------------------------------\n");
+    {
+        u64 tot = 0;
+        tot += mem_row_fill("64 KB fill (qword)", 64u * 1024u);
+        tot += mem_row_copy("64 KB copy (qword)", 64u * 1024u);
+        tot += mem_row_read("64 KB read (qword)", 64u * 1024u);
+        tot += mem_row_fill("256 KB fill (qword)", 256u * 1024u);
+        tot += mem_row_copy("256 KB copy (qword)", 256u * 1024u);
+        tot += mem_row_read("256 KB read (qword)", 256u * 1024u);
+        tot += mem_row_fill("1 MB fill (qword)", MEMB);
+        tot += mem_row_copy("1 MB copy (qword)", MEMB);
+        tot += mem_row_read("1 MB read (qword)", MEMB);
+
+        bench_chase();
+        {
+            double ns = 0.0;
+            if (tsc_per_sec && chase_hops)
+                ns = u64tod(chase_ticks) * 1e9 /
+                     (u64tod(tsc_per_sec) * u64tod(chase_hops));
+            field_fx("latency 1 MB (ns/hop)", (int)(ns * 10.0 + 0.5), "");
+        }
+        field("hops/s", chase_hops, "");
+        field("strided read (64 qwords)", bench_strided(), " MB/s");
+        field("MEMORY TOTAL", tot, " MB/s");
+    }
 
     if (fhandle != 0xFFFF) {
         u16 rc;
