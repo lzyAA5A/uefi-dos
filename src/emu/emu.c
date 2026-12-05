@@ -108,6 +108,27 @@ static void ega_hist_note(u32 off) { (void)off; }
 static void ega_write_byte(u32 off, u8 v)
 {
     ega_hist_note(off);
+#ifdef UEFIDOS_HOST
+    /* UEFIDOS_TRACE_EGA=<n>: the first n planar stores with the whole register
+     * state that decides them.  Guessing which write mode a driver uses has
+     * cost several rounds; this prints it instead. */
+    {
+        static long want = -1, done = 0;
+        if (want < 0) {
+            const char *e = getenv("UEFIDOS_TRACE_EGA");
+            want = e ? atol(e) : 0;
+        }
+        if (done < want) {
+            done++;
+            fprintf(stderr, "[ega] w %04lX v=%02X wm=%d bm=%02X mm=%X "
+                            "sr0=%02X sr1=%02X gc3=%02X lat=%02X%02X%02X%02X\n",
+                    (unsigned long)(off & 0xFFFFu), v, g_ega_gc_mode & 3,
+                    g_ega_bitmask, g_ega_map_mask, g_ega_gc[0], g_ega_gc[1],
+                    g_ega_gc[3], g_ega_latch[0], g_ega_latch[1],
+                    g_ega_latch[2], g_ega_latch[3]);
+        }
+    }
+#endif
     u32 o = off & (EGA_PLANE_SIZE - 1u);
     int wm = g_ega_gc_mode & 3;
     u8 rot = (u8)(g_ega_gc[3] & 7);

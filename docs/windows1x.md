@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.15.3).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.15.4).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6989,3 +6989,85 @@ swap file is simply not there.  Our DOS *can* create that name (verified:
 
 Verified: `--itest` 96 passed / 0 failed; EFI builds clean; Windows 1.01/1.04
 unaffected (no emulator behaviour changed this round, only tracing).
+
+
+## Round 67 -- Windows 2.03 cannot live without the EGA, and the paint idiom is one byte (1.15.4)
+
+Round 66 ended with "the screen has to be fixed in the emulator's EGA model".  This
+round measured the paint path instead of guessing at it.
+
+### Hiding the EGA does not give a usable CGA fallback
+
+`UEFIDOS_NOEGA=1` (the host knob that zeroes the BDA adapter byte at `0040:0087`)
+makes 2.03 write **nothing at all** to any video memory.  After a 120M-step run
+the three apertures are empty:
+
+```
+A0000 EGA  nonzero=0
+B0000 MDA  nonzero=0
+B8000 CGA  nonzero=0
+```
+
+and no `gfx: mode set` line is ever printed -- 2.03 gives up rather than falling
+back to 640x200.  So the EGA personality is mandatory for this media; there is no
+"just run it in CGA" escape hatch.
+
+### The driver's paint idiom, measured
+
+`UEFIDOS_TRACE_EGA=<n>` (new host knob) prints the first n planar stores with the
+whole register state that decides them:
+
+```
+[ega] w <off> v=<data> wm=<write mode> bm=<bit mask> mm=<map mask>
+          sr0=<set/reset> sr1=<enable set/reset> gc3=<rotate|ALU> lat=<four latches>
+```
+
+For a 2.03 startup the first 3000 stores are almost perfectly uniform:
+
+```
+    ('0', 'FF', 'F') 2994        write mode 0, bit mask FF, map mask 0F
+    ('0', 'FF', '3') 1           one per-plane set at the tail of the aperture
+    ('0', 'FF', 'C') 1
+    ('0', 'FF', '8') 1
+    ('0', 'FF', '4') 1
+    ('0', 'FF', '2') 1
+    ('0', 'FF', '1') 1
+values: v=86 x2990, v=00 x5, v=FF x2, v=03/02/01 once each
+```
+
+Read that literally: the driver **fills the whole 32 KB aperture with the single
+byte `86h` through all four planes at once** (`mm=F`), and the only
+plane-by-plane work in that window is one four-store sequence at offset `7FFD`
+(`mm=8/4/2/1`, values 3/2/1/0) which lies **outside the visible 28000 bytes** of a
+640x350 screen (`350*80 = 28000 = 0x6D60`).
+
+Because all four planes receive the same byte, every pixel of that fill gets colour
+index `0Fh` where `86h`'s bit is set and `00h` where it is not -- a 3-in-8 white
+dither on black (`86h` = `1000 0110`, so pixels 0, 2, 5, 6 of every byte).  That
+is exactly the fine screen-door the real-machine photos show.  So the desktop
+background is *what the driver wrote*; the defect is not a lost store.
+
+What is left, and is now the concrete open question, is the **text**: the menu bar
+(`File  View  Special`) is legible in the same frames where the body of the window
+is only dither, and a per-plane dump of one frame shows rows 8-10 with mixed
+content (`aa e0 e0 e0 c4 84 84 84 ...`) and rows 0/4 with pure dither.  The next
+step is to trace stores *after* the fill (a skip counter for
+`UEFIDOS_TRACE_EGA`) and check whether the glyph stores are landing at the
+expected offsets and with the expected bit masks -- the frame dumps also show
+`bm=00` on the final frames (a bit mask of zero writes nothing, so those frames
+are genuinely static) and the attribute controller is still never programmed
+(`ac=` all zero, `n=0`, `st=0` for every frame).
+
+### Also measured this round
+
+* A fresh 220M-step run of `build/w203ega.img` produces 10 dumped frames: eight
+  at 640x350 (the desktop) and two at 640x200 (the text restore on exit), i.e.
+  2.03 does reach its desktop and stay there; nothing crashes.
+* `UEFIDOS_DUMP_EGA_FRAMES=<prefix>` wrote 391 plane frames in a 120M-step run.
+  Every one of the last three reports
+  `mode=10 mm=0F wm=02 bm=00 rm=0 ... crtc=00:00 crtc09=00 crtc13=00 crtc17=00`
+  -- write mode 2 with a bit mask of zero, which is a no-op, again saying that the
+  picture was complete before those frames.
+
+Verified: `--itest` 96 passed / 0 failed, host and EFI builds 0 warnings
+(BOOTX64.EFI 293030 B, BOOTIA32.EFI 284885 B).

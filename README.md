@@ -504,6 +504,19 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.15.4) -- the EGA cannot be switched off, and the paint idiom is one byte.**
+With the EGA personality hidden (`UEFIDOS_NOEGA=1`) Windows 2.03 writes *nothing*
+to any video memory -- A0000, B0000 and B8000 all come back empty and no graphics
+mode is ever set -- so for this media the EGA card is mandatory and there is no
+CGA fallback. A new host knob, `UEFIDOS_TRACE_EGA=<n>`, prints the first n planar
+stores with the full register state behind them (write mode, bit mask, map mask,
+set/reset, rotate/ALU, latches). The first 3000 stores of a 2.03 startup are 2990
+copies of `wm=0 bm=FF mm=F v=86`: the driver fills the whole 32 KB aperture with
+`86h` through all four planes at once, which is a 3-in-8 white dither on black --
+exactly the screen-door in the photos. So the dither is what the driver drew, not
+a lost store; the remaining defect is in how the text that follows lands, which is
+the next thing to trace.
+
 **Newest (1.15.3) -- Windows 2.03 has no SYSTEM.INI.** All of Rounds 64-65 tried to
 fix the garbled 2.03 desktop by swapping display drivers, writing a different
 `SYSTEM.INI`, and deleting `SYSTEM.INI` outright. A file-call trace kills that
