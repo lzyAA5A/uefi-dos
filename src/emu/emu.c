@@ -2347,14 +2347,18 @@ static int gfx_kind_of(u16 mode)
     return 0;
 }
 
-/* EGA palette register: colour N comes from the standard 64-colour table */
+/* EGA palette register: the card's colour space is six bits, two bits per gun
+ * (red in bits 5-4, green in 3-2, blue in 1-0), and each two-bit level expands
+ * to 0 / 21 / 42 / 63 of the DAC's own six-bit scale.  Indexing the 16-entry
+ * CGA table with the raw code read past it and painted the desktop in colours
+ * that exist in no palette (1.15.5 did exactly that). */
 static void emu_ega_palette_reg(Emu *e, int idx, u8 color)
 {
+    static const u8 step[4] = { 0, 21, 42, 63 };
     if (idx < 0 || idx > 15) return;
-    const u8 *c = g_vga_default[color & 0x3F];
-    e->dac[idx * 3 + 0] = c[0];
-    e->dac[idx * 3 + 1] = c[1];
-    e->dac[idx * 3 + 2] = c[2];
+    e->dac[idx * 3 + 0] = step[(color >> 4) & 3];
+    e->dac[idx * 3 + 1] = step[(color >> 2) & 3];
+    e->dac[idx * 3 + 2] = step[color & 3];
 }
 
 static void emu_ega_palette(Emu *e)

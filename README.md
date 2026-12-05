@@ -504,6 +504,29 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.15.6) -- the palette that read past its own table.** An EGA palette
+register holds a **six-bit colour**, two bits per gun, and `emu.c` looked it up
+in the sixteen-entry CGA table: every register above 15 read 141 bytes past the
+end of the array and displayed a colour that exists in no palette.  Windows 2.03
+programs all sixteen registers through `INT 10h AX=1002h`, so **all fifteen of
+its colours came from out of bounds** -- the "magenta soup" desktop of the
+previous rounds was that bug, not Windows.  The lookup is now the hardware
+decode (`0 / 21 / 42 / 63` per gun), which also reproduces the standard EGA BIOS
+palette exactly.  Guessing which write mode a driver uses had already cost two
+rounds, so the round also added the instrument that ends the guessing:
+`tools/egatest.asm` -> `TOOLS\EGATEST.COM`, 472 bytes, which paints sixteen
+colour bars with write mode 2, a solid band with mode 0, a comb with mode 2 plus
+bit mask `F0h` and a band copied with mode 1 (the latch path), all through
+`INT 10h AX=1002h`'s standard palette.  Every pattern came out exactly as
+designed, so the card is faithful and what 2.03 paints is what it asks for: its
+display code fills the screen with index 0/15 dithers (`86h`, `E0h`, `AAh`,
+write mode 0, map mask `0Fh`) and draws glyph pixels one bit at a time (write
+mode 2, data `08h`, bit mask `10h`).  Windows 1.01 was exercised app by app:
+Executive, Clock, Paint, Cardfile, Calculator and the `Cannot run ROMAN.FON`
+dialog all open and render.  Note for scripted tests: the host build now runs
+200M steps in about six seconds, so `UEFIDOS_MOUSE_WAIT` wants ~4000 ms, not
+9000 -- with the old value the whole click arrives after the emulator halted.
+
 **Newest (1.15.5) -- the video BIOS calls 2.03 makes, and the one it never makes.**
 `UEFIDOS_TRACE_VID=1` now prints every video BIOS call with the registers before
 and after, and a full 2.03 start-up turns out to make just eight interesting

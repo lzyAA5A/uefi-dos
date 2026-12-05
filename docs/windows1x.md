@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.15.5).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.15.6).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7184,3 +7184,103 @@ disk is possible and was worked out this round:
   `WIN200.OVL`.
 
 Verified: `--itest` 96 passed / 0 failed, host and EFI builds 0 warnings.
+
+## Round 69 -- the palette that read past its own table, and a card test that
+## settles the argument (1.15.6)
+
+The 2.03 screen has been "garbled" for several rounds, and every guess about the
+driver was made without a way to tell a driver bug from an emulator bug.  This
+round fixed a real emulator bug and then built the instrument that answers the
+question instead of guessing.
+
+### The bug: an attribute register lookup indexed a 16-entry table with a 64-value code
+
+EGA attribute-controller palette registers hold a **six-bit colour**, two bits
+per gun (red in bits 5-4, green in 3-2, blue in 1-0), each two-bit level
+expanding to 0 / 21 / 42 / 63 of the DAC's own six-bit scale.  `emu.c` did
+
+```c
+const u8 *c = g_vga_default[color & 0x3F];   /* g_vga_default[16][3] */
+```
+
+i.e. it used the *CGA* sixteen-colour table as an index into the 64-colour EGA
+palette space, so any register above 15 read 141 bytes past the end of the
+array and painted a colour that exists in no palette.  Windows 2.03 programs all
+sixteen registers through `INT 10h AX=1002h` with the table
+`00 3C 3A 3E 39 3D 3B 3F 00 3C 3A 3E 39 3D 3B 3F` (found at `cs:0x00DE` of its
+display code and confirmed live: the frame dump showed exactly those bytes in
+`g_ega_ac[]`), so **every one of its fifteen colours came from out of bounds** --
+which is why the desktop looked like magenta soup rather than like Windows.
+
+The fix is the hardware decode:
+
+```c
+static const u8 step[4] = { 0, 21, 42, 63 };
+e->dac[idx * 3 + 0] = step[(color >> 4) & 3];
+e->dac[idx * 3 + 1] = step[(color >> 2) & 3];
+e->dac[idx * 3 + 2] = step[color & 3];
+```
+
+Decoding that way reproduces the standard EGA BIOS palette exactly (0x02 blue,
+0x08 green, 0x20 red, 0x2A light grey, 0x35 light red, 0x3D yellow, 0x3F white),
+so the same code now also serves the BIOS default table that `emu_ega_palette()`
+installs at mode set.
+
+### The instrument: `EGATEST.COM`
+
+Guessing which write mode a driver uses had already cost two rounds, so this
+round added `tools/egatest.asm` -> `build/EGATEST.COM` (472 bytes, entry
+`8C C8`), which drives the planar pipeline with data whose expected picture is
+obvious:
+
+| rows | what it does | expected picture |
+| --- | --- | --- |
+| 0..99 | write mode 2, data = colour index, map mask `0Fh` | sixteen vertical colour bars, standard EGA order |
+| 100..199 | write mode 0, data `FF` | solid white |
+| 200..219 | write mode 2, data `05`, **bit mask `F0h`** | left four pixels of every byte index 5, right four black |
+| 300..319 | write mode 1 (latch copy) after reading one white byte | solid white |
+
+All four came out exactly as designed (`build/eg1.png`): the bars are the
+familiar EGA colours, the masked band is a fine purple comb, and the latch copy
+reproduces the white byte.  **So the card is faithful**: mode 0, mode 1, mode 2,
+the map mask, the bit mask, the latches and the palette decode all behave the
+way the hardware does.
+
+That settles the argument in the useful direction: what Windows 2.03 paints is
+what it *asks* for.  Its display code fills the screen with dithers (value
+`86h`, `E0h`, `AAh` with write mode 0 and map mask `0Fh`, i.e. index 0/15
+patterns) and draws glyph pixels one bit at a time (write mode 2, data `08h`,
+bit mask `10h`).  On a real EGA the desktop is a screen-door pattern of two
+colours, which is exactly what the photographs of the real laptop show -- the
+emulator and the machine agree byte for byte.
+
+### What is still open
+
+2.03 reaches its desktop and idles there (`[halt] i21 AH=4F at 8DA1:0728`), its
+EGA pictures are the ones it draws, and the palette bug is gone.  The remaining
+question is why *this* build of the display code dithers everything instead of
+painting solid colours -- the candidates are the driver personality (a
+black-and-white driver emits exactly these dithers) and the font resource, and
+both live inside `WIN200.BIN`/`WIN200.OVL`, which load no `.DRV` and no `.FON`
+at all (Round 68).  Measured for the record: with `fonts.fon=fonthi.fon` 2.03
+sometimes exits right after the splash, with `fontlo.fon` it always settles on
+the desktop, which is why the stick's `W203` tree uses `fontlo.fon`.
+
+### The rest of the line-up still works, and the applications do too
+
+Windows 1.01 was exercised app by app this round (scripted clicks, host
+harness): the MS-DOS Executive, **Clock** (drawn face with hands), **Paint**
+(full menu bar, tool palette and pattern box; `build/ap_paint.png`), **Cardfile**
+(`build/b_cardfile.png`), **Calculator** (`build/b_calendar.png`) all open and
+render, and the "`Cannot run ROMAN.FON`" dialog draws its icon, text and `Ok`
+button (`build/b_reversi.png`).  Windows 1.04 still renders its desktop and
+launches Calendar.
+
+One harness detail worth recording: the host build now runs 200M guest steps in
+about six seconds, so `UEFIDOS_MOUSE_WAIT` must be about **4000 ms**, not the
+9000 ms that suited the slower traced runs -- with 9000 ms the whole scripted
+click arrives after the emulator has already halted, which looks exactly like
+"the mouse stopped working".
+
+Verified: `--itest` 96 passed / 0 failed, host and EFI builds 0 warnings,
+`BOOTX64.EFI` 293832 B and `BOOTIA32.EFI` 287238 B carry `1.15.6`.

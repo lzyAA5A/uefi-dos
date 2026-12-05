@@ -66,6 +66,9 @@ if (Test-Path (Join-Path $Build 'AUTOBANC.COM')) {
 if (Test-Path (Join-Path $Build 'ARENA.COM')) {
     $makeArgs += @('--file', (Join-Path $Build 'ARENA.COM') + '=ARENA.COM')
 }
+if (Test-Path (Join-Path $Build 'EGATEST.COM')) {
+    $makeArgs += @('--file', (Join-Path $Build 'EGATEST.COM') + '=EGATEST.COM')
+}
 # No SHUTDOWN here: the user gets a shell prompt to play with.
 $autoexec = @(
     'ECHO UEFI-DOS - DOS on UEFI, no BIOS, no V86.',

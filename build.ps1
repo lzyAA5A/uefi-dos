@@ -160,6 +160,23 @@ try {
                 if ($LASTEXITCODE -ne 0) { throw 'arena objcopy failed' }
                 Write-Host "built: $acom"
             }
+
+            # EGATEST.COM -- drives the EGA planar pipeline (mode 10h) with
+            # patterns whose expected picture is known, so "the 2.03 screen
+            # looks wrong" can be answered with the card instead of Windows.
+            $egSrc = Join-Path $Root 'tools/egatest.asm'
+            if (Test-Path $egSrc) {
+                $eo   = Join-Path $Build 'egatest.o'
+                $epe  = Join-Path $Build 'egatest.pe'
+                $ecom = Join-Path $Build 'EGATEST.COM'
+                & $As '--32' '-o' $eo $egSrc
+                if ($LASTEXITCODE -ne 0) { throw 'egatest assemble failed' }
+                & $Ld '-m' 'i386pe' '-Ttext' '0x100' '--image-base' '0' '-nostdlib' '-o' $epe $eo
+                if ($LASTEXITCODE -ne 0) { throw 'egatest link failed' }
+                & $Oc '-O' 'binary' '--only-section=.text' $epe $ecom
+                if ($LASTEXITCODE -ne 0) { throw 'egatest objcopy failed' }
+                Write-Host "built: $ecom"
+            }
         }
     }
 
@@ -239,8 +256,11 @@ try {
             $extraFiles += @('--file', "$Build/XMSTEST.COM=XMSTEST.COM")
         }
         if (Test-Path (Join-Path $Build 'WINBENCH.EXE')) { $extraFiles += 'WINBENCH.EXE' }
-if (Test-Path (Join-Path $Build 'ARENA.COM')) {
+        if (Test-Path (Join-Path $Build 'ARENA.COM')) {
             $extraFiles += @('--file', "$Build/ARENA.COM=ARENA.COM")
+        }
+        if (Test-Path (Join-Path $Build 'EGATEST.COM')) {
+            $extraFiles += @('--file', "$Build/EGATEST.COM=EGATEST.COM")
         }
 
         $autoexecLines = @(

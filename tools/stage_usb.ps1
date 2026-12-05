@@ -31,7 +31,7 @@ foreach ($pair in @(@('W101', $w101), @('W104', $w104), @('W203', $w203))) {
 }
 
 # --- tools ------------------------------------------------------------------
-$tools = @('AUTOBANC.COM', 'XMSTEST.COM','WINBENCH.EXE', 'ARENA.COM', 'INFO.COM', 'CAL.COM', 'SUM.COM', 'HEX.COM',
+$tools = @('AUTOBANC.COM', 'XMSTEST.COM','WINBENCH.EXE', 'ARENA.COM', 'EGATEST.COM', 'INFO.COM', 'CAL.COM', 'SUM.COM', 'HEX.COM',
            'CLOCK.COM', 'HELLO.COM', 'MOUSETST.COM', 'CGATEST.COM', 'CGATEXT.COM',
            'VRAM.COM', 'VESATEST.COM', 'GFXTEST.COM', 'KEYTEST.COM', 'DOS4TEST.COM')
 foreach ($t in $tools) {
@@ -58,7 +58,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.15.5 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.15.6 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
