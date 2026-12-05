@@ -504,6 +504,23 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.15.2) -- measuring the EGA card instead of guessing.** Windows 2.03
+now paints a legible 640x350 desktop (menu bar, `C:\WINDOWS` line, six columns,
+scroll bar) but the picture still carries a fine screen door. The frame dumps say
+where the fault is not: the attribute controller is *never written* (`3C0` writes
+= 0, `3DA` reads = 0), the CRTC is never written, the sequencer holds only the
+map mask and the graphics controller only the write mode; ~140k stores cover all
+350 rows with bit mask `FFh` for fills and `F8h`-style masks for glyphs; and an
+8x zoom proves the pixel mapping (true checkerboard, glyph bit 7 leftmost). So
+the pattern is what the driver wrote. Driver selection was pinned three ways:
+delete `display.drv` and 2.03 falls back to 640x200 and draws nothing; naming
+`egahibw.drv` still gives mode 10h but a cleaner picture; naming a nonexistent
+file changes nothing because 2.03 falls back to its built-in default table. New
+host knobs: `UEFIDOS_NOEGA` and per-frame `masks`/`ac`/store histograms. For
+QEMU the mouse path now uses a real `WaitForEvent` event-loop pump (every eighth
+poll, only while nothing has ever moved) -- QMP injection cannot address the
+emulated usb-mouse in this QEMU build, so it could not be confirmed there.
+
 **Newest (1.15.1) -- the pixel mask, and 2.03 gets its real EGA driver.** The
 EGA planes of 1.15.0 were addressing the screen correctly but compositing
 wrongly: the graphics controller's bit mask is a *destination* mask, and 1.15.0

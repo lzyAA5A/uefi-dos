@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.15.1).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.15.2).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6808,3 +6808,68 @@ the guest actually put its pixels" in one run, and the frame line now also print
 
 Verified: `--itest` 96 passed / 0 failed; Windows 1.01 still reaches its Executive
 (`gfx: mode set 640x200x8`, 20 frames) so the CGA path is untouched.
+
+## Round 65 -- what the EGA card is actually told, and a mouse the firmware never feeds (1.15.2)
+
+Round 64 fixed the write pipeline, and the picture is now legible: menu bar, the
+`C:\WINDOWS` path line, six columns of file names, a scroll bar.  It is still not
+right, and this round is the measurement that says where the fault is *not*.
+
+**The card's registers are at their defaults.**  Every frame dump reports
+`gc=000000000002000000 sr=00000F0000 ac=00000000000000000000000000000000 mode=00
+n=0 st=0` during the paint: the sequencer holds only the map mask (`0Fh`), the
+graphics controller only the write mode (`02h`), and the attribute controller is
+**never written at all** -- `n=0` is the count of `3C0` data writes, `st=0` the
+count of `3DA` reads.  The CRTC (`3D4`/`3D5`) is never written either, so the
+offset register stays zero and the renderer keeps its bytes-per-row fallback.
+There is no odd/even mode, no data rotate, no set/reset, no ALU function: the
+whole paint is "write mode 2, map mask all four planes, bit mask carves the
+glyph".
+
+**The stores land where the screen is.**  The new per-frame histogram shows
+`writes` climbing to ~140k with `off=0..32767` and **all 350 rows touched**, so the
+driver really does paint the whole 640x350 screen, more than once.  A mask
+histogram separates the two kinds of access: ~105k stores with bit mask `FFh`
+(fills) and ~6k with `00h`, plus the partial masks (`F8h` and friends) that stamp
+glyphs.  Write mode 1 -- the latch blitter -- is used **zero** times.
+
+**The pixel mapping is provably right.**  An 8x zoom of a background cell shows a
+true one-pixel checkerboard where the plane data alternates `55h`/`AAh` on
+consecutive rows, four-pixel colour bands where the data is constant, and glyphs
+whose bit 7 is the leftmost pixel.  A wrong stride, a mirrored bit order or a
+transposed plane would each destroy that; none of them does.  So the pattern on
+screen is what the driver wrote, and the remaining oddity (a fine screen door
+over the whole desktop) is either this driver's own output or a difference in how
+a real EGA card *displays* those bytes.
+
+**Which driver is loaded, tested three ways.**  Windows 2.03 here opens
+`WINDOWS\WIN.INI` but never opens `SYSTEM.INI`, and no `.DRV` file is opened
+through `INT 21h`, so the driver must come in through its own loader (FCB reads
+are not traced).  Three experiments pin the behaviour down:
+
+* `display.drv` deleted -> the guest falls back to mode 6 (640x200x2) and paints
+  nothing at all, so the file *is* what supplies the driver;
+* `SYSTEM.INI` `display.drv=egahibw.drv` -> still mode 10h, and the picture is
+  noticeably more coherent (proper menu bar, scroll bar, column rules);
+* `SYSTEM.INI` `display.drv=nosuch.drv` -> unchanged, because Windows 2.03 falls
+  back to its built-in default table (`SYSTEM.DRV`, `KEYBOARD.DRV`, `MOUSE.DRV`,
+  `DISPLAY.DRV`, `SOUND.DRV`, `COMM.DRV`, `FONTS.FON`, `OEMFONTS.FON`, found in
+  `WIN200.BIN` at file offset `0x8B1E`).
+
+**Host knob `UEFIDOS_NOEGA=1`** clears the EGA/VGA bits of `0040:0087` so a driver
+with both personalities takes its CGA path; measured, 2.03 then sets 640x200 and
+draws nothing, so hiding the card is not a workaround.
+
+**QEMU's mouse: the firmware driver never runs.**  A 2 ms one-shot timer plus
+`WaitForEvent` is now used as a real event-loop pump (every eighth poll, and only
+while no device has ever reported movement, so a working mouse pays nothing):
+`RestoreTPL(RaiseTPL(TPL_HIGH_LEVEL))` alone only dispatches notifications that
+are already queued, while a driver that arms its own periodic timer -- OVMF's USB
+mouse does -- needs the event loop to get control.  This is unverified on QEMU in
+this round; what *is* verified is that injection cannot reach the emulated mouse
+in this QEMU build (QMP `input-send-event` has no way to address the usb-mouse
+device: `device` omitted goes to the console, `usbmouse` and the QOM path both
+fail), so QEMU could never have confirmed a fix either way.
+
+Verified: `--itest` 96 passed / 0 failed; the EFI builds are clean; the USB stick
+was rewritten.

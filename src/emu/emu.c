@@ -65,6 +65,10 @@ static u8  g_ega_read_map;        /* 3CF index 4: plane a read returns       */
 static u8  g_ega_gc_mode;         /* 3CF index 5: write mode 0/1/2/3 bits    */
 static u8  g_ega_bitmask = 0xFF;  /* 3CF index 8: AND mask applied to value  */
 static u8  g_ega_seq_idx, g_ega_gc_idx, g_ega_attr_idx, g_ega_attr_flip;
+static u8  g_ega_ac[17];      /* attribute palette 0..15 plus the mode byte */
+#ifdef UEFIDOS_HOST
+static u32 g_ega_ac_writes, g_ega_status_reads;
+#endif
 static u8  g_ega_sr[8];
 static u8  g_ega_gc[16];
 static u8  g_ega_out[640 * 480];  /* rendered palette indices, read by flush */
@@ -82,12 +86,20 @@ static u8 g_ega_latch[4];
  * histogram below says so immediately. */
 static u32 g_ega_writes, g_ega_minoff = 0xFFFFFFFFu, g_ega_maxoff;
 static u16 g_ega_rowhit[400];
+static u32 g_ega_maskhist[256];   /* writes per bit-mask value */
+static u32 g_ega_modehist[4];     /* writes per write mode */
+static void ega_hist_note2(void)
+{
+    g_ega_maskhist[g_ega_bitmask]++;
+    g_ega_modehist[g_ega_gc_mode & 3]++;
+}
 static void ega_hist_note(u32 off)
 {
     g_ega_writes++;
     if (off < g_ega_minoff) g_ega_minoff = off;
     if (off > g_ega_maxoff) g_ega_maxoff = off;
     if (off / 80u < 400u) g_ega_rowhit[off / 80u]++;
+    ega_hist_note2();
 }
 #else
 static void ega_hist_note(u32 off) { (void)off; }
@@ -863,6 +875,12 @@ u16 emu_in_port(Emu *e, u16 port)
     case 0x21:      /* PIC mask register (IMR) */
         return g_pic_imr;
     case 0x3DA:     /* VGA/EGA input status 1: alternate retrace bits */
+        /* Reading this port resets the attribute controller's address/data
+         * flip-flop, which is how every driver starts a palette write. */
+        g_ega_attr_flip = 0;
+#ifdef UEFIDOS_HOST
+        g_ega_status_reads++;
+#endif
         return (u16)((g_io_ticks & 1) ? 0x09 : 0x00);
     case 0x3C4: return g_ega_seq_idx;               /* sequencer address     */
     case 0x3C5: return g_ega_sr[g_ega_seq_idx & 7];
@@ -1005,9 +1023,23 @@ void emu_out_port(Emu *e, u16 port, u16 val)
     case 0x3C0:
         /* The attribute port carries an index and then data; a flip-flop in the
          * card decides which one it is (reading 3DA clears it as well). */
-        if (!g_ega_attr_flip) g_ega_attr_idx = (u8)(val & 0x1F);
-        else if ((g_ega_attr_idx & 0x0F) < 16)
-            emu_ega_palette_reg(e, g_ega_attr_idx & 0x0F, (u8)(val & 0x3F));
+        if (!g_ega_attr_flip) {
+            g_ega_attr_idx = (u8)(val & 0x1F);
+        } else {
+            u8 ix = (u8)(g_ega_attr_idx & 0x1F);
+#ifdef UEFIDOS_HOST
+            g_ega_ac_writes++;
+#endif
+            if (ix < 16) {
+                g_ega_ac[ix] = (u8)(val & 0x3F);
+                /* bit 5 of the index selects the upper palette bank; only the
+                 * low bank drives the sixteen colours on screen here */
+                if (!(g_ega_attr_idx & 0x20))
+                    emu_ega_palette_reg(e, ix, (u8)(val & 0x3F));
+            } else if (ix == 0x10) {
+                g_ega_ac[16] = val;
+            }
+        }
         g_ega_attr_flip ^= 1;
         break;
     case 0x3D4: g_crtc_idx = (u16)(val & 0x1F); break;
@@ -2058,6 +2090,18 @@ void emu_video_flush(Emu *e)
                         for (int r = 0; r < 400; r++) if (g_ega_rowhit[r]) {
                             touched++; if (first < 0) first = r; last = r;
                         }
+                        {
+                            int m, top = 0, topv = 0;
+                            for (m = 0; m < 256; m++)
+                                if (g_ega_maskhist[m] > g_ega_maskhist[top]) top = m;
+                            topv = (int)g_ega_maskhist[top];
+                            fprintf(stderr, "[ega] masks ff=%u 00=%u f8=%u top=%02X(%d)"
+                                    " modes w0=%u w1=%u w2=%u w3=%u\n",
+                                    (unsigned)g_ega_maskhist[0xFF], (unsigned)g_ega_maskhist[0x00],
+                                    (unsigned)g_ega_maskhist[0xF8], top, topv,
+                                    (unsigned)g_ega_modehist[0], (unsigned)g_ega_modehist[1],
+                                    (unsigned)g_ega_modehist[2], (unsigned)g_ega_modehist[3]);
+                        }
                         fprintf(stderr, "[ega] store writes=%u off=%u..%u rows=%d [%d..%d]"
                                 " fill r0=%u r1=%u r2=%u r349=%u\n",
                                 (unsigned)g_ega_writes, (unsigned)g_ega_minoff,
@@ -2067,7 +2111,9 @@ void emu_video_flush(Emu *e)
                     }
                     fprintf(stderr, "[ega] frame %d mode=%02X mm=%02X wm=%02X bm=%02X rm=%u"
                             " sr04=%02X gc00=%02X gc01=%02X gc03=%02X gc06=%02X crtc=%02X:%02X"
-                            " crtc09=%02X crtc13=%02X crtc17=%02X sr02=%02X\n",
+                            " crtc09=%02X crtc13=%02X crtc17=%02X sr02=%02X"
+                                                " gc=%02X%02X%02X%02X%02X%02X%02X%02X%02X sr=%02X%02X%02X%02X%02X"
+                                                " ac=%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X" " mode=%02X n=%u st=%u\n",
                             ef_n, (unsigned)e->video_mode, (unsigned)g_ega_map_mask,
                             (unsigned)(g_ega_gc_mode & 3), (unsigned)g_ega_bitmask,
                             (unsigned)g_ega_read_map, (unsigned)g_ega_sr[4],
@@ -2075,7 +2121,26 @@ void emu_video_flush(Emu *e)
                             (unsigned)g_ega_gc[3], (unsigned)g_ega_gc[6],
                             (unsigned)g_crtc_reg[0x0C], (unsigned)g_crtc_reg[0x0D],
                             (unsigned)g_crtc_reg[0x09], (unsigned)g_crtc_reg[0x13],
-                            (unsigned)g_crtc_reg[0x17], (unsigned)g_ega_sr[2]);
+                            (unsigned)g_crtc_reg[0x17], (unsigned)g_ega_sr[2],
+                                (unsigned)g_ega_gc[0], (unsigned)g_ega_gc[1],
+                                (unsigned)g_ega_gc[2], (unsigned)g_ega_gc[3],
+                                (unsigned)g_ega_gc[4], (unsigned)g_ega_gc[5],
+                                (unsigned)g_ega_gc[6], (unsigned)g_ega_gc[7],
+                                (unsigned)g_ega_gc[8],
+                                (unsigned)g_ega_sr[0], (unsigned)g_ega_sr[1],
+                                (unsigned)g_ega_sr[2], (unsigned)g_ega_sr[3],
+                                (unsigned)g_ega_sr[4],
+                                (unsigned)g_ega_ac[0], (unsigned)g_ega_ac[1],
+                                (unsigned)g_ega_ac[2], (unsigned)g_ega_ac[3],
+                                (unsigned)g_ega_ac[4], (unsigned)g_ega_ac[5],
+                                (unsigned)g_ega_ac[6], (unsigned)g_ega_ac[7],
+                                (unsigned)g_ega_ac[8], (unsigned)g_ega_ac[9],
+                                (unsigned)g_ega_ac[10], (unsigned)g_ega_ac[11],
+                                (unsigned)g_ega_ac[12], (unsigned)g_ega_ac[13],
+                                (unsigned)g_ega_ac[14], (unsigned)g_ega_ac[15],
+                                (unsigned)g_ega_ac[16],
+                                (unsigned)g_ega_ac_writes,
+                                (unsigned)g_ega_status_reads);
                 }
             }
 #endif
@@ -5895,7 +5960,17 @@ static void install_ivt(Emu *e)
     emu_wb(e, 0x40, 0x66, 0x30);     /* CGA palette shadow */
     emu_ww(e, 0x40, 0x84, 24);       /* rows on screen - 1 */
     emu_ww(e, 0x40, 0x85, 16);       /* character height (VGA 8x16 font) */
+#ifdef UEFIDOS_HOST
+    {
+        /* UEFIDOS_NOEGA=1 hides the EGA/VGA card from the guest, which is how a
+         * driver that has an EGA path can be made to take its CGA path. */
+        static int noega = -1;
+        if (noega < 0) noega = getenv("UEFIDOS_NOEGA") ? 1 : 0;
+        emu_ww(e, 0x40, 0x87, (u16)(noega ? 0x0000 : 0x0060));
+    }
+#else
     emu_ww(e, 0x40, 0x87, 0x0060);   /* video flags: EGA present, 256K, VGA */
+#endif
     emu_ww(e, 0x40, 0x1A, 0);        /* keyboard buffer head */
     emu_ww(e, 0x40, 0x1C, 0);        /* keyboard buffer tail */
 }

@@ -483,6 +483,7 @@ static int live_buttons(int *live_count)
 #define FW_TPL_HIGH_LEVEL  31u
 #define FW_EVT_TIMER       0x80000000u
 #define FW_TIMER_PERIODIC  1u
+#define FW_TIMER_RELATIVE  2u
 
 static void *g_fw_pump_ev;   /* EFI_EVENT: a pointer-sized handle */
 static unsigned g_fw_pumps;
@@ -502,6 +503,25 @@ static void fw_pump_events(void)
     g_fw_pumps++;
 }
 
+/* A real wait, for firmware that only polls from a notify function.  Raising
+ * and restoring the TPL dispatches notifications that are ALREADY queued, but a
+ * driver that arms its own periodic timer (OVMF's USB mouse does) only runs when
+ * the firmware's event loop gets control.  WaitForEvent on a short one-shot
+ * timer is that event loop, so this blocks for 2 ms and lets every TPL_CALLBACK
+ * driver do its work.  It is only used while no device has ever reported
+ * movement, so a machine whose mouse works never pays for it. */
+static void fw_pump_wait(void)
+{
+    UINTN idx;
+    if (!g_fw_pump_ev) {
+        fw_pump_events();
+        if (!g_fw_pump_ev) return;
+    }
+    if (gBS->SetTimer(g_fw_pump_ev, FW_TIMER_RELATIVE, 20000) != EFI_SUCCESS) return;
+    gBS->WaitForEvent(1, &g_fw_pump_ev, &idx);
+    gBS->SetTimer(g_fw_pump_ev, FW_TIMER_PERIODIC, 20000);
+}
+
 int plat_mouse_poll(int *dx, int *dy, int *buttons)
 {
     EFI_SIMPLE_POINTER_STATE st;
@@ -513,6 +533,10 @@ int plat_mouse_poll(int *dx, int *dy, int *buttons)
     if (plat_mouse_present()) {
         int btns;
         fw_pump_events();   /* let the firmware driver produce input */
+        /* Nothing has ever moved: give the firmware's own drivers a real
+         * slice of time, but only every eighth poll so a machine that simply
+         * has no mouse cannot lose more than a few percent of its speed. */
+        if (silent > 64 && (g_fw_pumps & 7u) == 0) fw_pump_wait();
         int changed;
         int best = -1, bestmag = 0;
         int rdx = 0, rdy = 0;
