@@ -504,6 +504,21 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.15.1) -- the pixel mask, and 2.03 gets its real EGA driver.** The
+EGA planes of 1.15.0 were addressing the screen correctly but compositing
+wrongly: the graphics controller's bit mask is a *destination* mask, and 1.15.0
+applied it to the data, so every masked pixel went black instead of keeping the
+background. That is exactly how `EGAHIRES.DRV` draws text -- write mode 2, map
+mask `0Fh`, bit mask `F8h`/`00h`, one store per glyph byte -- so glyphs came out
+as solid eight-pixel blocks. The write pipeline is now data rotate, then ALU,
+then `plane = (old & ~mask) | (result & mask)` per selected plane (write mode 1
+included). The scan-line stride now comes from the CRTC offset register instead
+of an assumed 80 bytes. `tools/mk203.ps1` installs `EGAHIRES.DRV` (640x350x16)
+rather than `CGA.DRV`, so Windows 2.03 paints its MS-DOS Executive in sixteen
+colours: menu bar, `C:\WINDOWS` path, six columns of entries, scroll bar. Still
+open: the desktop texture reads as fine vertical striping instead of a smooth
+dither, and there is no reference capture to compare it with.
+
 **Newest (1.15.0) -- Windows 2.03 was running all along: EGA.** The blank screen
 after the 2.03 splash was not a hang.  The kernel was alive and painting its
 MS-DOS Executive, but it had set **EGA mode 10h (640x350x16)** -- and the emulator

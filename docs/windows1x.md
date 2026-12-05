@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.15.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.15.1).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6748,3 +6748,63 @@ so a picture can be compared with the exact register state behind it.
 **Verified**: `--itest` 96 passed / 0 failed; Windows 1.01 and 1.04 still reach
 their MS-DOS Executive desktops with the pointer (their CGA path is untouched --
 the new code only answers modes 0Dh..12h).
+
+## Round 64 -- the pixel mask the card applies, and a real EGA driver for 2.03 (1.15.1)
+
+Round 63 gave the emulator planar memory and Windows 2.03 painted its desktop into
+it, but the picture was still wrong in a specific way: glyphs came out as solid
+eight-pixel blocks of colour, and the whole screen was covered in vertical
+stripes.  The menu bar was legible, the file list was not.
+
+Two things were missing, and both are the sort of detail that only shows up when
+a real driver (not a test program) is the one writing.
+
+**The bit mask is a destination mask, not a data mask.**  The graphics
+controller's bit-mask register (`3CF` index 8) decides which *pixels of the byte
+being written* the access touches; the pixels it clears keep whatever was there.
+1.15.0 applied it to the data instead (`src &= bitmask`), so a masked-off pixel
+became black rather than keeping the background.  That is exactly how EGAHIRES
+draws text: `write mode 2`, map mask `0Fh`, bit mask `FFh`/`F8h`/`00h`, one store
+per glyph byte, the mask carving the glyph out of an eight-pixel colour run.  With
+the old code the carve-out became eight solid pixels.  The pipeline is now the
+hardware's: data rotate, then the ALU function, then
+`plane = (old & ~mask) | (result & mask)` per selected plane.  The same rule now
+also applies to write mode 1 (the latch blitter), which ignored the mask entirely.
+
+**The row stride belongs to the CRTC.**  `ega_render()` assumed 80 bytes per scan
+line.  The card's offset register (`3D4` index 13h) is the increment it applies
+between scan lines, in words, and a driver is free to make it wider than the
+visible row.  The renderer now reads it (and the byte/word bit of the mode
+register, `3D4` index 17h) and falls back to bytes-per-row only when the register
+is zero.
+
+**The 2.03 tree now installs `EGAHIRES.DRV`.**  `build/mk203.ps1` used to copy
+`CGA.DRV` to `display.drv`, which is the two-colour 640x200 profile; with the
+planar card in place the right profile is the 640x350 sixteen-colour driver
+(33040 bytes, shipped on the 2.03 media).  The script is tracked as
+`tools/mk203.ps1` and its `[machine]` map now names `egahires.drv`.  The rebuilt
+image is `build/w203ega.img`.
+
+**What 2.03 looks like now.**  With `UEFIDOS_EXEC_HIGH_IMAGE=1` (the stick's
+`CONFIG.EXE`-style rule, `CONFIG.SYS` has `EXECHIGH=ON`) the guest sets mode 10h,
+loads `EGAHIRES.DRV`, and paints the MS-DOS Executive at 640x350x16: menu bar
+(`File View Special`), the `C:\WINDOWS` path line, six columns of file entries,
+scroll bar, and a patterned desktop.  Frames are dumped with
+`UEFIDOS_DUMP_EGA_FRAMES=<prefix>` and rendered by `build/ega2ppm.py` (the
+four-plane dump plus the standard sixteen-colour palette).
+
+The texture of the desktop background is still not obviously right -- it comes
+out as fine vertical striping rather than a smooth dither -- and there is no
+reference picture of 2.03 on a real EGA card to compare against, so that stays
+open.  The register evidence is that the driver itself writes those bytes: in the
+frame dumps every plane of a background cell holds the *same* byte (`86h`, `55h`,
+`AAh` alternating by row), which a mono store through map mask `0Fh` produces by
+construction.
+
+Diagnostics added (host only): `[ega] store writes=N off=min..max rows=M [a..b]
+fill r0=.. r1=.. r2=.. r349=..` before every frame line, which answers "where does
+the guest actually put its pixels" in one run, and the frame line now also prints
+`crtc09` (max scan line), `crtc13` (offset), `crtc17` (mode) and `sr02` (map mask).
+
+Verified: `--itest` 96 passed / 0 failed; Windows 1.01 still reaches its Executive
+(`gfx: mode set 640x200x8`, 20 frames) so the CGA path is untouched.

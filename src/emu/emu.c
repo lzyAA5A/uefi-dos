@@ -76,8 +76,26 @@ static u8  g_ega_out[640 * 480];  /* rendered palette indices, read by flush */
  * the blitter Windows uses to copy a bitmap -- replays into the planes. */
 static u8 g_ega_latch[4];
 
+#ifdef UEFIDOS_HOST
+/* Where does the guest actually store?  A 640x350 16-colour screen is 28000
+ * bytes with an 80-byte scan line; if the driver used a different geometry the
+ * histogram below says so immediately. */
+static u32 g_ega_writes, g_ega_minoff = 0xFFFFFFFFu, g_ega_maxoff;
+static u16 g_ega_rowhit[400];
+static void ega_hist_note(u32 off)
+{
+    g_ega_writes++;
+    if (off < g_ega_minoff) g_ega_minoff = off;
+    if (off > g_ega_maxoff) g_ega_maxoff = off;
+    if (off / 80u < 400u) g_ega_rowhit[off / 80u]++;
+}
+#else
+static void ega_hist_note(u32 off) { (void)off; }
+#endif
+
 static void ega_write_byte(u32 off, u8 v)
 {
+    ega_hist_note(off);
     u32 o = off & (EGA_PLANE_SIZE - 1u);
     int wm = g_ega_gc_mode & 3;
     u8 rot = (u8)(g_ega_gc[3] & 7);
@@ -85,35 +103,37 @@ static void ega_write_byte(u32 off, u8 v)
     u8 set_reset = (u8)(g_ega_gc[0] & 0x0F);
     u8 enable_sr = (u8)(g_ega_gc[1] & 0x0F);
     u8 data = v;
-    if (wm == 1) {                    /* latch copy: the blitter's fast path */
-        for (int p = 0; p < 4; p++)
-            if (g_ega_map_mask & (1u << p)) g_ega_plane[p][o] = g_ega_latch[p];
-        return;
-    }
+    u8 mask = g_ega_bitmask;
     if (rot) data = (u8)((data >> rot) | (data << (8 - rot)));
     for (int p = 0; p < 4; p++) {
-        u8 src, cur;
+        u8 src, cur, res;
         if (!(g_ega_map_mask & (1u << p))) continue;
-        if (wm == 2) {
-            /* the value's low nibble IS the colour and the mask is ignored */
-            src = (u8)((v & (1u << p)) ? 0xFF : 0x00);
-        } else {
-            /* everything else goes through the bit mask, so a set/reset plane
-             * only paints the pixels the mask leaves enabled -- that is how the
-             * driver overlays a glyph on the background it just read back */
-            if (wm == 3 || (enable_sr & (1u << p)))
-                src = (u8)((set_reset & (1u << p)) ? 0xFF : 0x00);
-            else
-                src = data;
-            src &= g_ega_bitmask;
-        }
         cur = g_ega_plane[p][o];
-        switch (fn) {
-        case 1: g_ega_plane[p][o] = (u8)(src & cur); break;   /* AND */
-        case 2: g_ega_plane[p][o] = (u8)(src | cur); break;   /* OR  */
-        case 3: g_ega_plane[p][o] = (u8)(src ^ cur); break;   /* XOR */
-        default: g_ega_plane[p][o] = src; break;              /* replace */
+        if (wm == 1) {
+            /* latch copy: the blitter's fast path -- the mask still decides
+             * which pixels of the destination are replaced */
+            res = g_ega_latch[p];
+        } else {
+            if (wm == 2) {
+                /* the data byte's low nibble IS the colour: one bit per plane,
+                 * and the bit mask carves the glyph out of it */
+                src = (u8)((v & (1u << p)) ? 0xFF : 0x00);
+            } else if (wm == 3 || (enable_sr & (1u << p))) {
+                src = (u8)((set_reset & (1u << p)) ? 0xFF : 0x00);
+            } else {
+                src = data;
+            }
+            switch (fn) {
+            case 1: res = (u8)(src & cur); break;   /* AND */
+            case 2: res = (u8)(src | cur); break;   /* OR  */
+            case 3: res = (u8)(src ^ cur); break;   /* XOR */
+            default: res = src; break;              /* replace */
+            }
         }
+        /* The bit mask selects which PIXELS of the destination this access
+         * touches; the others keep their old value.  Applying it to the data
+         * instead (as an AND) turned every masked pixel black. */
+        g_ega_plane[p][o] = (u8)((cur & (u8)~mask) | (res & mask));
     }
 }
 
@@ -1981,9 +2001,19 @@ static void ega_render(Emu *e)
     int banked;
     if (w <= 0 || h <= 0 || w > 640 || h > 480) return;
     bpr = (w + 7) / 8;
+    /* The CRTC offset register (3D4 index 13h) is the address increment the
+     * card applies between two scan lines, in words.  Drivers may set it wider
+     * than the visible row (panning), so ask the hardware instead of assuming
+     * bytes-per-row. */
+    if (g_crtc_reg[0x13]) {
+        int st = (int)g_crtc_reg[0x13] * 2;
+        if (g_crtc_reg[0x17] & 0x40) st *= 2;   /* byte -> word addressing */
+        if (st >= bpr && st <= (int)EGA_PLANE_SIZE) bpr = st;
+    }
     banked = (e->video_mode == 0x0D || e->video_mode == 0x0E);
     for (int y = 0; y < h; y++) {
-        u32 off = banked ? (u32)(y >> 1) * (u32)bpr + ((y & 1) ? 0x2000u : 0u)
+        u32 bprv = (u32)((w + 7) / 8);
+        u32 off = banked ? (u32)(y >> 1) * bprv + ((y & 1) ? 0x2000u : 0u)
                          : (u32)y * (u32)bpr;
         u8 *dst = g_ega_out + (size_t)y * (size_t)w;
         for (int x = 0; x < w; x += 8) {
@@ -2023,14 +2053,29 @@ void emu_video_flush(Emu *e)
                     snprintf(fn, sizeof fn, "%s.%05d.bin", pre, ef_n++);
                     FILE *ff = fopen(fn, "wb");
                     if (ff) { fwrite(g_ega_plane, 1, sizeof g_ega_plane, ff); fclose(ff); }
+                    {
+                        int touched = 0, first = -1, last = -1;
+                        for (int r = 0; r < 400; r++) if (g_ega_rowhit[r]) {
+                            touched++; if (first < 0) first = r; last = r;
+                        }
+                        fprintf(stderr, "[ega] store writes=%u off=%u..%u rows=%d [%d..%d]"
+                                " fill r0=%u r1=%u r2=%u r349=%u\n",
+                                (unsigned)g_ega_writes, (unsigned)g_ega_minoff,
+                                (unsigned)g_ega_maxoff, touched, first, last,
+                                (unsigned)g_ega_rowhit[0], (unsigned)g_ega_rowhit[1],
+                                (unsigned)g_ega_rowhit[2], (unsigned)g_ega_rowhit[349]);
+                    }
                     fprintf(stderr, "[ega] frame %d mode=%02X mm=%02X wm=%02X bm=%02X rm=%u"
-                            " sr04=%02X gc00=%02X gc01=%02X gc03=%02X gc06=%02X crtc=%02X:%02X\n",
+                            " sr04=%02X gc00=%02X gc01=%02X gc03=%02X gc06=%02X crtc=%02X:%02X"
+                            " crtc09=%02X crtc13=%02X crtc17=%02X sr02=%02X\n",
                             ef_n, (unsigned)e->video_mode, (unsigned)g_ega_map_mask,
                             (unsigned)(g_ega_gc_mode & 3), (unsigned)g_ega_bitmask,
                             (unsigned)g_ega_read_map, (unsigned)g_ega_sr[4],
                             (unsigned)g_ega_gc[0], (unsigned)g_ega_gc[1],
                             (unsigned)g_ega_gc[3], (unsigned)g_ega_gc[6],
-                            (unsigned)g_crtc_reg[0x0C], (unsigned)g_crtc_reg[0x0D]);
+                            (unsigned)g_crtc_reg[0x0C], (unsigned)g_crtc_reg[0x0D],
+                            (unsigned)g_crtc_reg[0x09], (unsigned)g_crtc_reg[0x13],
+                            (unsigned)g_crtc_reg[0x17], (unsigned)g_ega_sr[2]);
                 }
             }
 #endif
