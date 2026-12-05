@@ -108,6 +108,11 @@ u32  irq_steps;              /* steps spent inside that handler (watchdog) */
     int  kbd_irq_pending;        /* a key is waiting for IRQ1 delivery */
     u8   kbd_irq_scan;           /* scan code latched for port 60h */
     int  kbd_out_valid;          /* port 60h holds an unread scan code */
+    /* Scan codes waiting for hardware-style delivery, make AND break.  A
+     * driver that repeats typematically (Windows 1.x/2.x) needs the break or
+     * one press of an arrow key scrolls until the next key arrives. */
+    u8   kbd_q[8];
+    u8   kbd_qh, kbd_qt;
     int  bus_irq_pending;        /* bus mouse (InPort) raised IRQ5 */
     u16  irq_ip, irq_cs, irq_sp, irq_ss;  /* return point of the IRQ handler */
     u16  irq_frame_ss, irq_frame_sp;     /* where our frame sits in the guest stack */

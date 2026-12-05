@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.14.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.14.1).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6482,3 +6482,85 @@ Release zip 602141 -> **605603** bytes; the image carries `BENCH64 EXE 16778`
 and `BENCH32 EXE 17918` (verified with `--fatlist`, because the stale
 `build/BENCH64.EXE` shadowing `build/sdk/BENCH64.EXE` had already produced one
 fake release earlier in this line of work).
+
+## Round 60 -- one Down arrow, forty lines: the break code nobody sent (1.14.1)
+
+Reported from the real machine: in Windows 1.01's Notepad one press of the Down
+arrow scrolls many lines. The benchmark numbers were fine, the desktop was fine,
+the pointer and the clicks were fine -- and this one was ours.
+
+### The keyboard path only ever sent make codes
+
+When a guest installs its own INT 9 handler -- which is exactly what the Windows
+1.x/2.x keyboard driver does -- `emu_kbd_pump()` hands the key over the hardware
+way: latch the scan code for port 60h and raise IRQ1. It latched `scan` and
+stopped there. A real keyboard sends the **break code** (`scan | 0x80`) when the
+key is released, and the Windows keyboard driver repeats a key typematically
+until that break arrives. So every press looked like a key held down for ever:
+one Down produced cursor-down, then another, and another, at the driver's repeat
+rate. Typing in a character key would have done the same thing, which is why the
+symptom looked like "the keyboard is too fast" rather than "a code is missing".
+
+UEFI cannot supply the release event -- `EFI_SIMPLE_TEXT_INPUT` and its
+`..._EX` variant report key presses only -- so the break has to be synthesised.
+
+### What the fix does
+
+`emu_kbd_pump()` now queues **two** bytes for the hardware path:
+
+```c
+    if (!vector_is_ours(e, 9)) {
+        kbd_hw_queue(e, (u8)(scan & 0x7F));
+        kbd_hw_queue(e, (u8)((scan & 0x7F) | 0x80));
+        e->kbd_irq_pending = 1;
+        return;
+    }
+```
+
+and the IRQ1 delivery latches **one byte per interrupt**, leaving the second one
+pending:
+
+```c
+    if (e->kbd_qh != e->kbd_qt) {
+        e->kbd_irq_scan = e->kbd_q[e->kbd_qh];
+        e->kbd_qh = (u8)((e->kbd_qh + 1) & 7);
+        e->kbd_out_valid = 1;
+    }
+    e->kbd_irq_pending = (e->kbd_qh != e->kbd_qt);
+    inject_irq(e, 9);
+```
+
+One byte per IRQ1 is what makes the ordering safe: the break stays pending until
+the guest has EOId the make, and the 8259 holds the next request while the ISR
+bit is set, so the driver always reads make then break. The FIFO is eight bytes
+(`e->kbd_q[8]`, `kbd_qh`/`kbd_qt`) and a full queue drops rather than wedging.
+The BIOS-buffer path -- what the shell and every DOS program that does not hook
+INT 9 uses -- is untouched: it takes the make code only, as it always did.
+
+Net effect for the guest: **one press is one event**. There is no typematic
+repeat any more, because the emulator cannot know how long a key was held; a tap
+is the honest model of what the firmware told us.
+
+### Evidence
+
+New host-only knob `UEFIDOS_TRACE_KBD=1` prints every port-60h read and every
+IRQ1 latch. Booting Windows 1.01 with `UEFIDOS_KBD=DOWN,DOWN,DOWN,DOWN` and
+reading the trace of the *guest's own* handler at `1607:01A1`:
+
+```
+[kbd] irq1 latch=50 queued=1
+[kbd] port60 read 50 (make) at 1607:01A1
+[kbd] irq1 latch=D0 queued=0
+[kbd] port60 read D0 (break) at 1607:01A1
+```
+
+four times, exactly once per scripted key -- make, break, no duplicates, in
+order, read by the driver rather than by us. Before the change the second and
+fourth lines did not exist.
+
+Host build and EFI build 0 warnings, `--itest` 96 passed / 0 failed.
+
+Honest scope: the *mechanism* is verified at the driver boundary. Whether Notepad
+now moves exactly one line per press is the user's test on the real laptop --
+that is the whole point of the fix, and reporting it as verified without that
+would be the kind of claim this file has had to retract before.

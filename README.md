@@ -504,6 +504,20 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.14.1) -- the break code nobody sent.** One press of the Down arrow in
+Windows 1.01's Notepad scrolled many lines, and the cause was ours: when a guest
+installs its own INT 9 handler (the Windows 1.x/2.x keyboard driver does), the
+emulator delivered the scan code the hardware way but **never sent the break
+code** (`scan | 0x80`). Firmware only reports key presses -- `EFI_SIMPLE_TEXT_INPUT`
+has no release event -- and the Windows driver repeats a key typematically until
+it sees the release, so every press looked like a key held down for ever.
+`emu_kbd_pump()` now queues make **and** break (an eight-byte FIFO), and IRQ1
+latches one byte per interrupt with the second left pending, so the 8259's ISR
+bit keeps them in order and the driver always reads make then break. The
+BIOS-buffer path (the shell, every DOS program that does not hook INT 9) is
+unchanged. Verified with the new `UEFIDOS_TRACE_KBD=1`: the guest's handler at
+`1607:01A1` reads `50` then `D0`, exactly once per scripted key.
+
 **Newest (1.14.0) -- IPC, and the clock it is divided by.** `BENCH64.EXE` gained an
 **IPC** section and the native API gained the clock to compute it: `cpu_info`
 (`family`/`model`/`stepping` + rated and current MHz, read from

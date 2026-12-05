@@ -150,6 +150,16 @@ static u8 g_bus_cmd;        /* 23Eh: control register as written, | 0Fh */
  * when IRQ5 fired) so "the pointer moves but clicks do nothing" can be traced
  * without the very slow full port trace. */
 #ifdef UEFIDOS_HOST
+#ifdef UEFIDOS_HOST
+/* UEFIDOS_TRACE_KBD=1: report every port-60h read and every IRQ1 delivery, so
+ * the make/break pair can be seen arriving at the guest's own handler. */
+static int trace_kbd_env(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("UEFIDOS_TRACE_KBD") ? 1 : 0;
+    return v;
+}
+#endif
 static int trace_mouse_env(void)
 {
     static int cached = -1;
@@ -742,6 +752,11 @@ u16 emu_in_port(Emu *e, u16 port)
         if (e->kbd_out_valid) {
             v = e->kbd_irq_scan;
             e->kbd_out_valid = 0;
+#ifdef UEFIDOS_HOST
+            if (trace_kbd_env())
+                fprintf(stderr, "[kbd] port60 read %02X (%s) at %04X:%04X\n", v,
+                        (v & 0x80) ? "break" : "make", e->cs, e->ip);
+#endif
         }
         return v;
     }
@@ -1056,6 +1071,17 @@ static int kbd_pop(Emu *e, int *scan, int *ascii)
     return 1;
 }
 
+/* One byte for the hardware path.  Silently dropped when the FIFO is full: a
+ * lost repeat is better than a wedged keyboard, and 8 entries is ten keys of
+ * make+break. */
+static void kbd_hw_queue(Emu *e, u8 sc)
+{
+    u8 nxt = (u8)((e->kbd_qt + 1) & 7);
+    if (nxt == e->kbd_qh) return;
+    e->kbd_q[e->kbd_qt] = sc;
+    e->kbd_qt = nxt;
+}
+
 u16 g_i21_caller_cs = 0;
 u16 g_i21_caller_ip = 0;
 
@@ -1071,10 +1097,18 @@ void emu_kbd_pump(Emu *e)
     else { asc = k & 0xFF; scan = kbd_scan_of(asc); }
     /* A program that installed its own INT 9 handler (Windows 1.x/2.x keyboard
      * drivers) expects hardware-style delivery: latch the scan code for port
-     * 60h and raise IRQ1 instead of writing into the BIOS buffer. */
+     * 60h and raise IRQ1 instead of writing into the BIOS buffer.
+     *
+     * The BREAK code is queued right behind the make code.  Firmware only ever
+     * reports key presses (EFI_SIMPLE_TEXT_INPUT has no release event), so
+     * without a synthetic break a driver that does typematic repeat -- which is
+     * exactly what the Windows 1.x/2.x keyboard driver does -- sees the key as
+     * held down for ever.  Symptom on real hardware: one press of the Down
+     * arrow in Notepad scrolled many lines, because every repeat period
+     * produced another cursor-down. */
     if (!vector_is_ours(e, 9)) {
-        e->kbd_irq_scan = (u8)scan;
-        e->kbd_out_valid = 1;
+        kbd_hw_queue(e, (u8)(scan & 0x7F));
+        kbd_hw_queue(e, (u8)((scan & 0x7F) | 0x80));
         e->kbd_irq_pending = 1;
         return;
     }
@@ -6761,8 +6795,24 @@ int emu_run(Emu *e)
                 if (e->kbd_irq_pending) {
                     if (vector_is_ours(e, 9)) {
                         e->kbd_irq_pending = 0;     /* no guest handler hooked */
+                        e->kbd_qh = e->kbd_qt;      /* drop whatever was queued */
                     } else if (!delivered) {
-                        e->kbd_irq_pending = 0;
+                        /* Latch ONE byte per IRQ1 so the make code and its
+                         * break code arrive as two separate interrupts, the way
+                         * the hardware delivers them.  The second one stays
+                         * pending until the guest has EOId the first (the 8259
+                         * holds it), which is what keeps them in order. */
+                        if (e->kbd_qh != e->kbd_qt) {
+                            e->kbd_irq_scan = e->kbd_q[e->kbd_qh];
+                            e->kbd_qh = (u8)((e->kbd_qh + 1) & 7);
+                            e->kbd_out_valid = 1;
+                        }
+                        e->kbd_irq_pending = (e->kbd_qh != e->kbd_qt);
+#ifdef UEFIDOS_HOST
+                        if (trace_kbd_env())
+                            fprintf(stderr, "[kbd] irq1 latch=%02X queued=%d\n",
+                                    e->kbd_irq_scan, e->kbd_irq_pending);
+#endif
                         inject_irq(e, 9);
                         delivered = 1;
                     }
