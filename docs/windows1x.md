@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.15.2).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.15.3).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6873,3 +6873,119 @@ fail), so QEMU could never have confirmed a fix either way.
 
 Verified: `--itest` 96 passed / 0 failed; the EFI builds are clean; the USB stick
 was rewritten.
+
+
+## Round 66 -- Windows 2.03 has no SYSTEM.INI (1.15.3)
+
+The display of the 2.03 desktop is still wrong (the menu bar is legible, the file
+list below it comes out as horizontal slabs), so this round went looking for
+ground truth instead of guessing: a **real SETUP install** would tell us which
+driver, font and mode Windows itself picks.  It turned out to be reachable, and
+the trip rewrote what we know about this build.
+
+### SETUP was never being driven correctly
+
+`SETUP.EXE` (44039 B, MZ, `cs:ip 0000:5CA0`) is media-version correct and runs.
+Its first screen is a **four-item menu**, whose text we recovered by scanning the
+guest's own memory after the run (`build/showmem.py` dumps B800/B000 and greps
+the 1 MB snapshot):
+
+```
+ to run from floppy disks or from your hard disk.
+ Please indicate what kind of disks you want.
+ Install on 1 high capacity disk (1.2MB or more)
+ Install on 2 5.25" disks (360KB)
+ Install on 2 3.5" disks (720KB)
+ Install on a hard disk
+```
+
+Every earlier "SETUP fails" result was simply **ENTER on the default**, which is
+the 1.2 MB *diskette* install.  That is why the DOS call trace showed
+
+```
+[i21] open mode=0 share=0 "SETUP.INF" -> h=5
+[i21] open mode=0 share=0 "WIN.INI"   -> h=5
+[i21] open mode=0 share=0 "WIN.CNF"   -> h=5
+[i21] open mode=2 share=0 "A:WIN.COM" -> FAIL err=15 rc=7      ; invalid drive
+Error: Can't open WIN.CNF (FILES= may be too small or disk full).
+```
+
+-- not a missing WIN.CNF at all (the file is 3952 B and opens fine) but a target
+of **drive A:**, which this machine does not have.  Two further rules followed:
+
+* `DOWN,DOWN,DOWN,ENTER` selects "Install on a hard disk".  SETUP then shows the
+  destination directory (`C:\WINDOWS`, from `[data]` in `SETUP.INF`) and answers
+  `It's impossible to set up Windows in the current directory.` if SETUP itself
+  is being run from that directory -- so the media must live elsewhere
+  (`C:\SETUP`) and the target stays `C:\WINDOWS`.
+* `SETUP.INF`'s `[harddisk]` section maps *diskette numbers* to directories:
+  `(1 = "c:\winsetup\disk1\")`, `(4 = "c:")`.  Our assembled tree has all nine
+  installation disks flattened into one directory, so
+  `(1..9 = "c:\setup\")` makes SETUP read every "diskette" from the hard disk
+  instead of asking for A:.
+
+With those three things SETUP drives a genuine install: it walks its menu, asks
+for the destination, shows `Confirm your choice  ENTER`, and goes on to its
+printer list (`Epson LQ800 [Epson LQ 2]`, ...).  A scripted install needs
+`UEFIDOS_KBD='DOWN,DOWN,DOWN'` plus `UEFIDOS_KBD_GUARD=ENTER` (the guard is the
+key handed out once the script is exhausted -- the knob exists exactly for
+menu-driven installers); the harness's `UEFIDOS_KBD_MAX_POLLS` (default 100000)
+must be raised, otherwise the guard stops arriving in a tight polling loop and
+SETUP sits on its confirmation screen forever.
+
+Tree assembly was also fixed for this: `build/mk203.ps1` now copies plain media
+names first and only lets a `WINDOWS_<name>` placeholder fill a gap, because the
+flattened media carries 1-byte stubs that used to overwrite real files (that is
+how the MS-DOS Executive became a 1-byte `MSDOS.EXE` in 1.11.4).
+
+### What a trace of the real startup says: this build never reads SYSTEM.INI
+
+With `UEFIDOS_TRACE_FILES=1` (new: every `AH=3Dh` open, every `AH=3Ch` create,
+and -- new in `src/emu/fcb.c` -- every FCB open) the entire file traffic of a
+2.03 startup is:
+
+```
+[i21] open "C:\WINDOWS\WIN200.BIN"    [i21] open "CON" x5
+[i21] open "C:\WINDOWS\WIN200.OVL" x3 [i21] open "C:\WINDOWS\WIN.INI"
+```
+
+and nothing else: **no SYSTEM.INI, no DISPLAY.DRV, no KERNEL.EXE, no GDI.EXE,
+no USER.EXE, no FONTS.FON, and zero FCB calls**.  A string scan of every 2.03
+binary (WIN200.BIN 226048 B, WIN200.OVL 272528 B, WIN.COM 6990 B, KERNEL.EXE,
+GDI.EXE, USER.EXE) finds no `EGAHIRES`, `EGALORES`, `EGAHIBW` or `CGA.DRV`
+anywhere -- only the generic `DISPLAY` token.  So this media is a
+**combined-overlay build**: the kernel *and* its drivers are inside
+`WIN200.OVL`, and the only configuration file it consults is `WIN.INI`.
+
+That retroactively explains every failed driver experiment of Rounds 64-65
+(deleting `display.drv`, swapping in `EGALORES.DRV`, writing a different
+`SYSTEM.INI`, deleting `SYSTEM.INI`): none of them could have changed anything.
+The garbled 640x350 picture has to be fixed in the emulator's EGA model, not in
+the Windows file set.
+
+Also cleared up: `[open-fail] \xchg.$$$  (abs xchg.$$$)` is harmless.  The name
+is a literal in `WIN.COM` (file offset 0x15D, right next to `winoldap.grb`) and
+in `WIN200.BIN`/`USER.EXE`; it is Windows 2.x's swap-out file, and the message
+comes from `dos_unlink`/`dos_rmdir` in `src/kernel/dos.c` reporting that a stale
+swap file is simply not there.  Our DOS *can* create that name (verified:
+`COPY \SETUP\SETUP.INF \XCHG.$$$` -> `XCHG.$$$  20747  14:14  12-05-26`).
+
+### New host diagnostics kept from this round
+
+* `UEFIDOS_TRACE_FILES=1` -- `src/emu/int21.c` prints `[i21] open mode=%d
+  share=%d "%s" -> h=%d` / `[i21] open err=%u rc=%d` for `AH=3Dh` and
+  `[i21] create attr=%02X "%s" rc=%d err=%u -> h=%d` for `AH=3Ch`.
+* The same knob makes `src/emu/fcb.c`'s `fcb_open()` print `[fcb] open "%s"` /
+  `[fcb] create "%s"`, because FCB traffic is invisible to the handle-level
+  trace.  (Measuring 2.03: zero FCB opens.  That is itself the finding.)
+* `build/showmem.py` decodes both B800 and B000 text screens from a 1 MB
+  `UEFIDOS_DUMP_MEM` snapshot and lists every printable string in low memory
+  containing `drive`, `disk` or `windows` -- that is how the SETUP menu text and
+  the `Please indicate what kind of disks you want.` prompt were recovered
+  without a single screen dump.
+* `build/mk203.ps1` (tracked) assembles a *source* tree for SETUP:
+  `C:\SETUP` with all 203 media files (3936101 B) and an empty `C:\WINDOWS`,
+  `[harddisk]` rewritten to `c:\setup\`, image `build/w203i2.img`.
+
+Verified: `--itest` 96 passed / 0 failed; EFI builds clean; Windows 1.01/1.04
+unaffected (no emulator behaviour changed this round, only tracing).

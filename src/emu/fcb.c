@@ -25,6 +25,22 @@
 #include "kernel/dos.h"
 #include "plat.h"
 
+#ifdef UEFIDOS_HOST
+#include <stdio.h>
+#include <stdlib.h>
+
+/* UEFIDOS_TRACE_FILES=1: FCB opens are invisible to the handle-level trace in
+ * int21.c, and Windows 1.x/2.x reach for FCB calls when it reads its own INI
+ * files in a DOS 2.x-style environment.  Without this the answer to "does
+ * Windows read SYSTEM.INI at all?" is unanswerable. */
+static int fcb_trace_files(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("UEFIDOS_TRACE_FILES") ? 1 : 0;
+    return on;
+}
+#endif
+
 #define FCB_REC_DEFAULT 128
 #define FCB_CHUNK       512
 
@@ -174,6 +190,10 @@ static void fcb_open(Emu *e, u16 fs, u16 fo, int create)
     if (!fcb_name(e, fs, fo, path, sizeof(path), NULL)) { fcb_set_al(e, 0xFF); return; }
     int h;
     int rc;
+#ifdef UEFIDOS_HOST
+    if (fcb_trace_files())
+        fprintf(stderr, "[fcb] %s \"%s\"\n", create ? "create" : "open", path);
+#endif
     if (create) {
         /* FCB byte +0x0B is the last character of the extension, not an
          * attribute: DOS always creates FCB files as normal archive files. */

@@ -504,6 +504,30 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.15.3) -- Windows 2.03 has no SYSTEM.INI.** All of Rounds 64-65 tried to
+fix the garbled 2.03 desktop by swapping display drivers, writing a different
+`SYSTEM.INI`, and deleting `SYSTEM.INI` outright. A file-call trace kills that
+whole line of attack: a 2.03 startup opens exactly `WIN200.BIN`, five `CON`
+handles, `WIN200.OVL` (three times) and `WIN.INI` -- no `SYSTEM.INI`, no
+`DISPLAY.DRV`, no `KERNEL.EXE`/`GDI.EXE`/`USER.EXE`, no `FONTS.FON`, and zero FCB
+calls. A string scan of every 2.03 binary finds no `EGAHIRES`, `EGALORES`,
+`EGAHIBW` or `CGA.DRV` at all, only the generic `DISPLAY` token: this media is a
+combined-overlay build whose kernel *and* drivers live inside `WIN200.OVL`, and
+the only configuration file it reads is `WIN.INI`. The screen has to be fixed in
+the emulator's EGA model, not in the Windows file set. Getting to that answer
+also uncovered why SETUP "never worked": its first screen is a four-item menu
+whose default is the 1.2 MB **diskette** install, so every ENTER we ever sent
+answered "install to drive A:" (`[i21] open mode=2 "A:WIN.COM" -> FAIL err=15`).
+`DOWN,DOWN,DOWN,ENTER` selects "Install on a hard disk"; SETUP refuses to install
+into the directory it runs from, so the media belongs in `C:\SETUP` while the
+target stays `C:\WINDOWS`; and `SETUP.INF`'s `[harddisk]` section
+(`(1..9 = "c:\setup\")`) makes all nine installation "disks" come from the hard
+disk instead of drive A:. With those three things SETUP walks a genuine install
+(destination screen, `Confirm your choice`, printer list). New diagnostics:
+`UEFIDOS_TRACE_FILES=1` traces every `AH=3Dh` open, `AH=3Ch` create and every FCB
+open (`src/emu/fcb.c`), and `tools/mk203src.ps1` assembles the SETUP source tree
+and rewrites `[harddisk]`.
+
 **Newest (1.15.2) -- measuring the EGA card instead of guessing.** Windows 2.03
 now paints a legible 640x350 desktop (menu bar, `C:\WINDOWS` line, six columns,
 scroll bar) but the picture still carries a fine screen door. The frame dumps say

@@ -18,6 +18,17 @@
  * target from a pointer it should not trust, and the machine dies a few
  * hundred instructions later when an interrupt vectors into the garbage.
  * Windows 2.x's loader is the reason this exists. */
+#ifdef UEFIDOS_HOST
+/* UEFIDOS_TRACE_FILES=1: every DOS open/create with its result.  SETUP.EXE
+ * reports "Can't open X" for any file it cannot get a handle on, so the exact
+ * failing call and our error code matter. */
+static int trace_files(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("UEFIDOS_TRACE_FILES") ? 1 : 0;
+    return on;
+}
+#endif
 static int trace_lowmem(void)
 {
     static int on = -1;
@@ -1095,6 +1106,17 @@ void int21_handler(Emu *e)
         read_dos_str(e, e->ds, e->dx, path, sizeof(path));
         int h;
         int rc = dos_open_ex(path, open_mode, share, &h);
+#ifdef UEFIDOS_HOST
+        if (trace_files())
+            fprintf(stderr, "[i21] open mode=%d share=%d \"%s\" -> %s%s\n",
+                    open_mode, share, path,
+                    rc == FAT_OK ? "h=" : "FAIL rc=",
+                    rc == FAT_OK ? "" : "");
+        if (trace_files() && rc == FAT_OK)
+            fprintf(stderr, "[i21] open handle=%d\n", h);
+        if (trace_files() && rc != FAT_OK)
+            fprintf(stderr, "[i21] open err=%u rc=%d\n", (unsigned)dos_error_code(rc), rc);
+#endif
         if (rc != FAT_OK) { set_err(e, (u8)dos_error_code(rc)); return; }
         dos_jft_sync(e);
         set_ok(e);
@@ -1107,6 +1129,13 @@ void int21_handler(Emu *e)
         int h;
         int rc = dos_creat_ex(path, e->cx & 0xFF,
                               (e->ax & 0xFF) <= 4 ? (int)(e->ax & 0xFF) : 0, 2, &h);
+#ifdef UEFIDOS_HOST
+        if (trace_files())
+            fprintf(stderr, "[i21] create attr=%02X \"%s\" rc=%d err=%u -> h=%d\n",
+                    (unsigned)(e->cx & 0xFF), path, rc,
+                    rc == FAT_OK ? 0u : (unsigned)dos_error_code(rc),
+                    rc == FAT_OK ? h : -1);
+#endif
         if (rc != FAT_OK) { set_err(e, (u8)dos_error_code(rc)); return; }
         dos_jft_sync(e);
         set_ok(e);
