@@ -217,6 +217,23 @@ static int dapi_fs_type(u8 drive)
     return dos_fs_type((int)drive);
 }
 
+/* CPU identity plus the rated and the live clock, so a native program can turn
+ * a measured instructions/s into an IPC figure instead of assuming the clock.
+ * cur_mhz comes from IA32_PERF_STATUS and therefore moves with turbo. */
+static i32 dapi_cpu_info(u16 *family, u16 *model, u16 *stepping,
+                         u32 *base_mhz, u32 *cur_mhz)
+{
+    int f = 0, m = 0, s = 0, base = 0, cur = 0;
+    int rc = plat_cpu_numbers(&f, &m, &s, &base, &cur);   /* needs all five */
+    if (rc != 0) return (i32)rc;
+    if (family)   *family   = (u16)f;
+    if (model)    *model    = (u16)m;
+    if (stepping) *stepping = (u16)s;
+    if (base_mhz) *base_mhz = (u32)base;
+    if (cur_mhz)  *cur_mhz  = (u32)cur;
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* table                                                               */
 /* ------------------------------------------------------------------ */
@@ -248,7 +265,8 @@ const dosapi_services g_dosapi = {
     dapi_exec16,
     dapi_mount,
     dapi_unmount,
-    dapi_fs_type
+    dapi_fs_type,
+    dapi_cpu_info
 };
 
 const dosapi_exports g_dosapi_exports = {

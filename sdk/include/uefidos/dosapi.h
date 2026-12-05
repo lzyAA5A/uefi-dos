@@ -32,7 +32,7 @@ typedef signed int         i32;
 typedef signed short       i16;
 typedef unsigned long long u64;
 
-#define DOSAPI_VERSION 0x0101u      /* 1.01: long names in find records */
+#define DOSAPI_VERSION 0x0102u      /* 1.02: cpu_info() -- identity + live clock */
 
 /* UEFI configuration-table GUID -> dosapi_exports
  * 55454449-2D44-4F53-4150-4900-000000000001 */
@@ -111,6 +111,13 @@ typedef struct dosapi_services {
     u16  (*mount)(u8 drive, const char *img_path);
     u16  (*unmount)(u8 drive);
     int  (*fs_type)(u8 drive);                  /* 12/16/32, 0 = absent */
+
+    /* 1.02: appended at the end so no existing offset moves.
+     * CPU identity and live clock.  Returns 0 on success.  base_mhz is the
+     * rated (non-turbo) clock, cur_mhz the clock the core is running at right
+     * now, read from IA32_PERF_STATUS; either may be 0 when unavailable. */
+    i32 (*cpu_info)(u16 *family, u16 *model, u16 *stepping,
+                    u32 *base_mhz, u32 *cur_mhz);
 } dosapi_services;
 
 /* What a native app receives as its first argument (and what an EFI

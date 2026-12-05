@@ -131,6 +131,23 @@ static void field_fx(const char *label, int tenths, const char *unit)
     outs("\n");
 }
 
+/* same row again, three decimal places (the value arrives in thousandths) --
+ * IPC is a small number and needs the resolution */
+static void field_fx3(const char *label, int milli, const char *unit)
+{
+    int f;
+    if (milli < 0) milli = 0;
+    label_pad(label);
+    outu((u64)(milli / 1000));
+    outc('.');
+    f = milli % 1000;
+    outc((char)('0' + (f / 100) % 10));
+    outc((char)('0' + (f / 10) % 10));
+    outc((char)('0' + f % 10));
+    outs(unit);
+    outs("\n");
+}
+
 /* ------------------------------------------------------------------ */
 /* timebase                                                            */
 /* ------------------------------------------------------------------ */
@@ -588,6 +605,163 @@ static u64 mem_row_read(const char *label, u32 bytes)
 }
 
 /* ------------------------------------------------------------------ */
+/* IPC: one fixed-instruction kernel, measured in two clock states     */
+/* ------------------------------------------------------------------ */
+
+/* The kernel in ipc_run() is EXACTLY 64 integer instructions, written as
+ * inline asm so the count is a property of this source text and not of what
+ * -O2 happens to emit for a C expression.  Eight groups of eight, each group
+ *   addl $imm,%a   xorl %b,%a   roll $imm,%a   addl %a,%b
+ *   subl $imm,%b   xorl %b,%a   rorl $imm,%a   xorl %a,%b
+ * and every one of them reads what the previous one wrote, so the 64 form a
+ * single dependency chain: the core cannot overlap one block with the next and
+ * instructions/s gets a stable numerator.  No memory operands, no branches, no
+ * multiplies, no calls -- 64 retired ALU ops per iteration, so the instruction
+ * count the row reports is iterations of this block x IPC_INSNS.
+ *
+ *   instruction budget: 8 groups x 8 instructions = 64
+ *
+ * Checked against the emitted code (objdump of build\sdk\BENCH64.EXE and
+ * BENCH32.EXE): the 64 appear exactly as written -- 64 is what the row counts.
+ * Outside them the loop costs 2 instructions on i386 (sub/jne) and 6 on x86-64
+ * (gcc keeps the loop-carried values in a separate register pair, so two movs
+ * in and two movs out join sub/jne).  The reported rate is therefore ~3% (32-bit)
+ * to ~9% (64-bit) below what the core really retired: it under-reports the IPC
+ * rather than flattering it. */
+#define IPC_INSNS  64
+#define IPC_BLOCKS 256                  /* 256 blocks = 16384 insns per TSC read */
+
+/* One TSC-timed second of the kernel; returns the instruction count that ran. */
+static u64 ipc_run(void)
+{
+    u32 a = 0x12345678u, b = 0x9ABCDEF0u;
+    u64 iters = 0, t0 = rdtsc();
+    for (;;) {
+        u32 n = IPC_BLOCKS;
+        while (n--) {
+            __asm__ __volatile__(
+                /* 1..8 */
+                "addl $0x1111, %0\n\t"
+                "xorl %1, %0\n\t"
+                "roll $7, %0\n\t"
+                "addl %0, %1\n\t"
+                "subl $0x2a2a, %1\n\t"
+                "xorl %1, %0\n\t"
+                "rorl $13, %0\n\t"
+                "xorl %0, %1\n\t"
+                /* 9..16 */
+                "addl $0x1235, %0\n\t"
+                "xorl %1, %0\n\t"
+                "roll $5, %0\n\t"
+                "addl %0, %1\n\t"
+                "subl $0x3b3b, %1\n\t"
+                "xorl %1, %0\n\t"
+                "rorl $11, %0\n\t"
+                "xorl %0, %1\n\t"
+                /* 17..24 */
+                "addl $0x2468, %0\n\t"
+                "xorl %1, %0\n\t"
+                "roll $9, %0\n\t"
+                "addl %0, %1\n\t"
+                "subl $0x4c4c, %1\n\t"
+                "xorl %1, %0\n\t"
+                "rorl $17, %0\n\t"
+                "xorl %0, %1\n\t"
+                /* 25..32 */
+                "addl $0x3579, %0\n\t"
+                "xorl %1, %0\n\t"
+                "roll $3, %0\n\t"
+                "addl %0, %1\n\t"
+                "subl $0x5d5d, %1\n\t"
+                "xorl %1, %0\n\t"
+                "rorl $19, %0\n\t"
+                "xorl %0, %1\n\t"
+                /* 33..40 */
+                "addl $0x48ac, %0\n\t"
+                "xorl %1, %0\n\t"
+                "roll $11, %0\n\t"
+                "addl %0, %1\n\t"
+                "subl $0x6e6e, %1\n\t"
+                "xorl %1, %0\n\t"
+                "rorl $23, %0\n\t"
+                "xorl %0, %1\n\t"
+                /* 41..48 */
+                "addl $0x5bdf, %0\n\t"
+                "xorl %1, %0\n\t"
+                "roll $15, %0\n\t"
+                "addl %0, %1\n\t"
+                "subl $0x7f7f, %1\n\t"
+                "xorl %1, %0\n\t"
+                "rorl $21, %0\n\t"
+                "xorl %0, %1\n\t"
+                /* 49..56 */
+                "addl $0x6f1e, %0\n\t"
+                "xorl %1, %0\n\t"
+                "roll $21, %0\n\t"
+                "addl %0, %1\n\t"
+                "subl $0x8a8a, %1\n\t"
+                "xorl %1, %0\n\t"
+                "rorl $7, %0\n\t"
+                "xorl %0, %1\n\t"
+                /* 57..64 */
+                "addl $0x7e2d, %0\n\t"
+                "xorl %1, %0\n\t"
+                "roll $17, %0\n\t"
+                "addl %0, %1\n\t"
+                "subl $0x9b9b, %1\n\t"
+                "xorl %1, %0\n\t"
+                "rorl $5, %0\n\t"
+                "xorl %0, %1\n\t"
+                : "+r"(a), "+r"(b));
+        }
+        iters += (u64)IPC_BLOCKS;
+        if (rdtsc() - t0 >= tsc_per_sec) break;
+    }
+    sink = ((u64)a << 32) ^ (u64)b;    /* keeps the whole chain real */
+    return iters * (u64)IPC_INSNS;
+}
+
+/* ~200 ms of near-idle before the light window: a PAUSE-polled TSC spin.  No
+ * memory traffic, so the core is free to climb to its highest turbo ratio. */
+static void ipc_idle_200ms(void)
+{
+    u64 span = udiv_small(tsc_per_sec, 5u, (u32 *)0);   /* a fifth of a second */
+    u64 t0 = rdtsc();
+    if (!span) span = 1;
+    while (rdtsc() - t0 < span) __asm__ __volatile__("pause");
+}
+
+/* ~3 s of sustained load ahead of the loaded window: the file's own copy, FPU
+ * and streaming-read loops, each one TSC second long.  Their numbers go to the
+ * sink so nothing is optimised away; what matters here is the heat left behind,
+ * which is what pulls the core off its turbo ratio. */
+static void ipc_burn_loaded(void)
+{
+    sink += bench_mcopy(MEMB);      /* 1 s: 1 MB qword copies  */
+    sink += bench_fpu();            /* 1 s: FPU add/mul/sub/div */
+    sink += bench_mread(MEMB);      /* 1 s: 1 MB streaming read */
+}
+
+/* IPC in thousandths = instructions/s / (MHz * 1e6); -1 when the clock is
+ * unknown, so the caller prints n/a instead of dividing by zero. */
+static int ipc_milli(u64 insns, u32 mhz)
+{
+    if (!mhz || !insns) return -1;
+    return (int)((u64tod(insns) / (u64tod(mhz) * 1000000.0)) * 1000.0 + 0.5);
+}
+
+/* one IPC row: three decimals, or n/a when there was no clock to divide by */
+static void ipc_row(const char *label, int milli)
+{
+    if (milli < 0) {
+        label_pad(label);
+        outs("n/a\n");
+        return;
+    }
+    field_fx3(label, milli, "");
+}
+
+/* ------------------------------------------------------------------ */
 
 int uefidos_main(const uefidos_exports *api, const char *args)
 {
@@ -716,6 +890,73 @@ int uefidos_main(const uefidos_exports *api, const char *args)
         field("hops/s", chase_hops, "");
         field("strided read (64 qwords)", bench_strided(), " MB/s");
         field("MEMORY TOTAL", tot, " MB/s");
+    }
+
+    /* ---------------- IPC ---------------- */
+    outs("--------------------------------------------------------\n");
+    outs("IPC\n");
+    outs("--------------------------------------------------------\n");
+    {
+        /* IPC = instructions/s / (clock_mhz * 1e6) -- honest only if the clock
+         * is read rather than assumed, which is what cpu_info() is for.  The
+         * same 64-instruction kernel is timed in two power states: right after
+         * the core has been left near-idle (turbo) and right after three
+         * seconds of sustained load (power/thermally limited).  The clock is
+         * taken at the END of each window, i.e. the clock the core was really
+         * running at while the instructions retired. */
+        u16 cfam = 0, cmod = 0, cstp = 0;
+        u32 base_mhz = 0, cur_mhz = 0;
+        i32 ok;
+
+        /* a 1.01 kernel's table ends before cpu_info: do not call past it */
+        if (api->version >= DOSAPI_VERSION)
+            ok = S->cpu_info(&cfam, &cmod, &cstp, &base_mhz, &cur_mhz);
+        else
+            ok = -1;
+
+        if (ok != 0 || (!base_mhz && !cur_mhz)) {
+            label_pad("IPC");
+            outs("unavailable (no MSR access)\n");
+        } else {
+            u64 ins_l, ins_h;
+            u32 mhz_l, mhz_h;
+            int ipc_l, ipc_h;
+
+            field("kernel insns/iter", (u64)IPC_INSNS, "");
+            field("rated clock", (u64)base_mhz, " MHz");
+
+            /* light: ~200 ms near-idle, then one TSC-timed second */
+            outs("IPC light (turbo)\n");
+            ipc_idle_200ms();
+            ins_l = ipc_run();
+            cur_mhz = 0;
+            (void)S->cpu_info(&cfam, &cmod, &cstp, &base_mhz, &cur_mhz);
+            mhz_l = cur_mhz;
+            ipc_l = ipc_milli(ins_l, mhz_l);
+            field("instructions/s", ins_l, "");
+            field("clock at that moment", (u64)mhz_l, " MHz");
+            ipc_row("IPC", ipc_l);
+
+            /* loaded: three seconds of sustained load, then the same window */
+            outs("IPC loaded (sustained)\n");
+            ipc_burn_loaded();
+            ins_h = ipc_run();
+            cur_mhz = 0;
+            (void)S->cpu_info(&cfam, &cmod, &cstp, &base_mhz, &cur_mhz);
+            mhz_h = cur_mhz;
+            ipc_h = ipc_milli(ins_h, mhz_h);
+            field("instructions/s", ins_h, "");
+            field("clock at that moment", (u64)mhz_h, " MHz");
+            ipc_row("IPC", ipc_h);
+
+            /* the whole point in one number: 1.000 means the work per cycle
+             * did not move when the clock did */
+            if (ipc_l > 0 && ipc_h > 0)
+                field_fx3("IPC drift (loaded/light)",
+                          (int)((u64tod((u64)ipc_h) / u64tod((u64)ipc_l)) * 1000.0 + 0.5), "");
+            else
+                ipc_row("IPC drift (loaded/light)", -1);
+        }
     }
 
     if (fhandle != 0xFFFF) {

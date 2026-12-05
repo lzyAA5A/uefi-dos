@@ -504,6 +504,34 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.14.0) -- IPC, and the clock it is divided by.** `BENCH64.EXE` gained an
+**IPC** section and the native API gained the clock to compute it: `cpu_info`
+(`family`/`model`/`stepping` + rated and current MHz, read from
+`IA32_PERF_STATUS`) is the **last** member of `dosapi_services`, slot 27 of 28,
+so no existing offset moved; `DOSAPI_VERSION` is now `0x0102u` (258), and a
+native app guards the call with `api->version >= DOSAPI_VERSION` so a new
+`BENCH64.EXE` cannot call past an older kernel's table.
+
+The test itself is a **64-instruction dependency chain** (8 groups of
+`add/xor/rol/add/sub/xor/ror/xor`, volatile inline asm, each instruction feeding
+the next so the CPU cannot overlap iterations away), counted in the source and
+re-verified in the objdump of both binaries. It runs in two states: **light
+(turbo)** after ~200 ms of near-idle, and **loaded (sustained)** after about
+three seconds of this file's own memory and FPU loops. Each prints
+`instructions/s`, `clock at that moment` (sampled at the end of the window, the
+steady state) and `IPC` to three decimals; the section closes with
+`IPC drift (loaded/light)`. A drift near 1.000 means the core executes the same
+instructions per cycle at both ends of its clock range; clearly below that at
+the high clock means the boost state is feed-limited rather than latency-bound.
+Loop scaffolding outside the block costs 2 instructions per iteration on i386
+and 6 on x86-64, so the rate under-reports by ~3 % / ~9 % (stated in the code).
+Where `RDMSR` is not available the section prints one row
+`IPC  unavailable (no MSR access)`.
+
+`BENCH64.EXE` 14130 -> 16778 bytes, `BENCH32.EXE` 14757 -> 17918; the EFI build
+is warning-free again (`plat_cpu_describe`/`plat_cpu_temp_c10` had four
+`-Wsign-compare`, three `-Wmisleading-indentation` and one `-Wunused-variable`),
+`--itest` is 96 passed / 0 failed.
 | Area | Status |
 | --- | --- |
 | UEFI boot, x86_64 | works — PE32+ `BOOTX64.EFI`, boots from the disk boot entry |

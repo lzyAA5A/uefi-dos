@@ -1564,9 +1564,9 @@ int plat_cpu_describe(char *buf, int max)
         for (i = 0; brand[i] == ' '; i++) { }
         { while (brand[i] && n < (u32)max - 1) buf[n++] = brand[i++]; }
     } else {
-        for (i = 0; i < 4; i++) if (n < max - 1) buf[n++] = (char)((b >> (i * 8)) & 0xFF);
-        for (i = 0; i < 4; i++) if (n < max - 1) buf[n++] = (char)((d >> (i * 8)) & 0xFF);
-        for (i = 0; i < 4; i++) if (n < max - 1) buf[n++] = (char)((c >> (i * 8)) & 0xFF);
+        for (i = 0; i < 4; i++) if (n < (u32)max - 1) buf[n++] = (char)((b >> (i * 8)) & 0xFF);
+        for (i = 0; i < 4; i++) if (n < (u32)max - 1) buf[n++] = (char)((d >> (i * 8)) & 0xFF);
+        for (i = 0; i < 4; i++) if (n < (u32)max - 1) buf[n++] = (char)((c >> (i * 8)) & 0xFF);
     }
     cpu_cpuid(1, 0, &a, &b, &c, &d);
     fam = (a >> 8) & 0x0Fu;  mod = (a >> 4) & 0x0Fu;  st = a & 0x0Fu;
@@ -1576,24 +1576,27 @@ int plat_cpu_describe(char *buf, int max)
     if (maxleaf >= 0x06u) cpu_cpuid(0x06u, 0, &l6, &b, &c, &d);
     if (!base) base = (u32)((cpu_rdmsr(0xCEu) >> 8) & 0xFFu) * 100u;
     { u32 r = (u32)((cpu_rdmsr(0x198u) >> 8) & 0xFFu); if (r) cur = r * 100u; }
-    if (n < max - 1) buf[n++] = ' ';
-    if (n < max - 1) buf[n++] = 'f'; n = (int)cpu_p32(buf, n, max, fam);
-    if (n < max - 1) buf[n++] = '/';
-    if (n < max - 1) buf[n++] = 'm'; n = (int)cpu_p32(buf, n, max, mod);
-    if (n < max - 1) buf[n++] = '/';
-    if (n < max - 1) buf[n++] = 's'; n = (int)cpu_p32(buf, n, max, st);
-    if (n < max - 1) buf[n++] = ' ';
+    if (n < (u32)max - 1) buf[n++] = ' ';
+    if (n < (u32)max - 1) buf[n++] = 'f';
+    n = (int)cpu_p32(buf, n, max, fam);
+    if (n < (u32)max - 1) buf[n++] = '/';
+    if (n < (u32)max - 1) buf[n++] = 'm';
+    n = (int)cpu_p32(buf, n, max, mod);
+    if (n < (u32)max - 1) buf[n++] = '/';
+    if (n < (u32)max - 1) buf[n++] = 's';
+    n = (int)cpu_p32(buf, n, max, st);
+    if (n < (u32)max - 1) buf[n++] = ' ';
     n = (int)cpu_p32(buf, n, max, base);
-    if (n < max - 1) buf[n++] = '/';
+    if (n < (u32)max - 1) buf[n++] = '/';
     n = (int)cpu_p32(buf, n, max, cur);
-    { const char *tail = " MHz"; int j = 0; while (tail[j] && n < max - 1) buf[n++] = tail[j++]; }
-    buf[n < max ? n : max - 1] = 0;
+    { const char *tail = " MHz"; int j = 0; while (tail[j] && n < (u32)max - 1) buf[n++] = tail[j++]; }
+    buf[n < (u32)max ? n : (u32)max - 1] = 0;
     return (int)n;
 }
 
 int plat_cpu_temp_c10(int *c10, int *tjmax10, int *src)
 {
-    u32 a = 0, b = 0, c = 0, d = 0, maxleaf, l6;
+    u32 b = 0, c = 0, d = 0, maxleaf, l6;
     u32 tj, raw;
     if (!c10 || !tjmax10 || !src) return -1;
     cpu_cpuid(0, 0, &maxleaf, &b, &c, &d);

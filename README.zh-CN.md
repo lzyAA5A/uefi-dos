@@ -271,6 +271,27 @@ MS-DOS 4.00，而 Windows 1.x 遇到高于 3.x 的版本就拒绝启动，所以
 
 ## 功能状态
 
+**最新（1.14.0）—— IPC，以及用来做除数的那个频率。** `BENCH64.EXE` 新增 **IPC** 段，
+原生 API 也随之补上了它需要的频率：`cpu_info`（家族/型号/步进 + 额定与当前 MHz，
+取自 `IA32_PERF_STATUS`）作为 `dosapi_services` 的**最后一个**成员（28 个函数指针里的第 27 个），
+既有偏移一个都没动；`DOSAPI_VERSION` 升到 `0x0102u`（258），应用侧用
+`api->version >= DOSAPI_VERSION` 把门，新 `BENCH64.EXE` 不会越过旧内核的表去调用。
+
+测试本体是一条 **64 条指令的依赖链**（8 组 `add/xor/rol/add/sub/xor/ror/xor`，
+`volatile` 内联汇编，每条都吃上一条的结果，CPU 无法把迭代重叠掉），在源码里点清、
+又在两个二进制的 objdump 里逐条核对过。它在两种状态下各跑一秒：**light（turbo）**
+先静默约 200 ms 再单线程跑；**loaded（sustained）**先烧约三秒本文件自己的内存/浮点循环
+再跑同一段。每态打印 `instructions/s`、`clock at that moment`（窗口**结束**时采样，取稳态）
+与三位小数的 `IPC`，末尾一行 `IPC drift (loaded/light)`。drift 接近 1.000 说明核心在频率
+两端每周期执行的指令数相同；高频端明显低于 1.000 则说明加速态受**供给限制**（等缓存/预取）
+而非受自身延迟限制。块外的循环开销在 i386 上每迭代 2 条、x86-64 上 6 条，
+所以速率分别低估约 3% / 9%（代码注释里写明了）。拿不到 `RDMSR` 时整段只打印一行
+`IPC  unavailable (no MSR access)`。
+
+`BENCH64.EXE` 14130 → 16778 字节，`BENCH32.EXE` 14757 → 17918；EFI 构建重新回到零警告
+（`plat_cpu_describe`/`plat_cpu_temp_c10` 曾有 4 个 `-Wsign-compare`、3 个
+`-Wmisleading-indentation` 和 1 个 `-Wunused-variable`），`--itest` 96 通过 / 0 失败。
+
 | 领域 | 状态 |
 | --- | --- |
 | UEFI 启动（x86_64） | 可用 — PE32+ `BOOTX64.EFI`，从磁盘启动项自动进入 |

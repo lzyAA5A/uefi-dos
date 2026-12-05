@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.12.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.14.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6373,3 +6373,112 @@ and says `n/a` when that is not available.
 Verified: host + EFI builds 0 warnings, `--itest` 96 passed / 0 failed,
 AUTOBANCH prints the CPU group (`f6/m183/s1` on this i9-14900HX) and both
 temperature lines.
+
+## Round 59 -- instructions per cycle, and the clock it is divided by (1.14.0)
+
+Every benchmark so far answered "how much work per second". None of them answered
+"how much work per *cycle*", because a native program had no way to ask what the
+core clock actually was. So the round began with an API hole, not a test.
+
+### The hole: no clock visible to native code
+
+`plat_cpu_numbers()` already existed (it reads `IA32_PERF_STATUS`, MSR `0x198`,
+and the brand string), and the 16-bit guest could reach it through `INT E0h`
+function `AL=24h`. Native 32/64-bit programs cannot: they go through
+`dosapi_services`, which had no entry for it. Added
+
+```c
+    i32 (*cpu_info)(u16 *family, u16 *model, u16 *stepping,
+                    u32 *base_mhz, u32 *cur_mhz);
+```
+
+as the **last** member of `dosapi_services` -- slot 27 of 28 function pointers,
+after `fs_type`, so no existing offset moved -- implemented in `src/api/dosapi.c`
+as `dapi_cpu_info()` over `plat_cpu_numbers()`, in the file's existing
+`dapi_*` + positional-initialiser style. `DOSAPI_VERSION` went `0x0101u` ->
+`0x0102u` (258).
+
+The header exists **twice**: `sdk/include/uefidos/dosapi.h` is an ABI copy of
+`src/api/dosapi.h`, and `src/api/dosapi.c` is compiled with `-Isrc`, so the same
+member and the same version bump had to land in both or the kernel's table and
+every native app's view of it would disagree. Callers guard with
+`if (api->version >= DOSAPI_VERSION)`, so a new `BENCH64.EXE` cannot call past an
+older kernel's table and crash.
+
+### The measurement: a 64-instruction dependency chain
+
+A loop body of 8 groups of 8:
+
+```
+add imm,%a / xor %b,%a / rol imm,%a / add %a,%b
+sub imm,%b / xor %b,%a / ror imm,%a / xor %a,%b
+```
+
+= **64 instructions**, each one reading the previous one's result, written in
+`volatile` inline asm with `"+r"` constraints so the count is a property of the
+source and not of `-O2`. The chain is the point: with independent instructions
+the CPU overlaps iterations and the "instructions per cycle" figure becomes a
+measurement of the out-of-order window instead of the core.
+
+Counted honestly and then checked in the emitted code (`build\blk64.txt` and
+`build\blk32.txt`, objdump, lines 11-74 = exactly 64 instructions in both,
+matching the source one-for-one). The **loop scaffolding is outside the block**
+and is not free: 2 instructions per iteration on i386 (`sub`, `jne`) and 6 on
+x86-64 (gcc keeps the loop-carried registers in a different pair, so 2 moves in
+and 2 moves out plus `sub`/`jne`). The reported rate therefore under-reports real
+retirement by about **3 % (32-bit)** and **9 % (64-bit)**; both numbers are in the
+comment next to the kernel.
+
+### Two clock states, deliberately driven
+
+Software cannot set the frequency, so the test drives the CPU into two states and
+measures each:
+
+* **light (turbo)** -- ~200 ms of near-idle (`PAUSE`, polled so it still uses the
+  CPU a little), then one TSC-timed second of the kernel single-threaded. The
+  core is at its highest turbo ratio here.
+* **loaded (sustained)** -- roughly three seconds of this file's own memory-copy,
+  FPU and memory-read loops first (about 3 s of sustained load), then the same
+  one-second window. The core is power/thermally limited and has fallen back
+  towards its rated clock.
+
+Each state prints `instructions/s`, `clock at that moment` (the clock is sampled
+at the **end** of the window -- the steady state, not the instant it spiked),
+and `IPC` to three decimals. `rated clock` from `cpu_info`'s `base_mhz` sits
+above them, and the section closes with `IPC drift (loaded/light)`.
+
+### What the number means
+
+IPC should be a property of the code and the core, not of the frequency: a
+drift near **1.000** says the core executes the same instructions per cycle at
+both ends of its clock range, which is the expected result for a dependency-
+chained integer kernel. A drift clearly below 1.000 at the high clock means the
+boost state is **feed-limited** -- the pipeline is waiting on cache or
+prefetch rather than on its own latency, which is a more interesting finding
+than the clock itself. `IPC` above ~1-2 for this kernel would be the opposite
+warning: a chain that is not really chained (taken as a bug in the test, not a
+record).
+
+Guard rails: `cpu_info` returning non-zero, or both clocks 0 (no MSR access, e.g.
+a VM that traps `RDMSR`), prints one row `IPC  unavailable (no MSR access)` and
+skips the rest of the section. `ipc_milli()` returns -1 for a zero clock, so
+there is no division to guard at the call site. No libgcc helper is needed --
+`-nostdlib` links clean on both targets, `u64tod()` and `udiv_small()` do the
+64-bit work.
+
+### Also this round: the EFI build is warning-free again
+
+`src/uefi/efi_plat.c` had accumulated four `-Wsign-compare`,
+three `-Wmisleading-indentation` and one `-Wunused-variable` diagnostic around
+`plat_cpu_describe()`/`plat_cpu_temp_c10()` (the string builder used `int n`
+against `u32 max`, and `cpu_p32()` took `int` for both). Fixed by making the
+types agree at each site and by splitting the three `if (...) ...; n = ...`
+one-liners. Host build and EFI build both report **0 warnings, 0 errors**;
+`--itest` remains **96 passed / 0 failed**.
+
+Sizes: `BENCH64.EXE` 14130 -> **16778**, `BENCH32.EXE` 14757 -> **17918**,
+`BOOTX64.EFI` 286263 -> **287337**, `BOOTIA32.EFI` 279102 -> **279153**.
+Release zip 602141 -> **605603** bytes; the image carries `BENCH64 EXE 16778`
+and `BENCH32 EXE 17918` (verified with `--fatlist`, because the stale
+`build/BENCH64.EXE` shadowing `build/sdk/BENCH64.EXE` had already produced one
+fake release earlier in this line of work).
