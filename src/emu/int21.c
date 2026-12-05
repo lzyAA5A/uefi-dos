@@ -2188,6 +2188,20 @@ void int10_handler(Emu *e)
 {
     trace_call(e, 0x10);
     u8 ah = (u8)(e->ax >> 8);
+#ifdef UEFIDOS_HOST
+    /* UEFIDOS_TRACE_VID=1: every video BIOS call with the registers before and
+     * after.  A driver that asks the BIOS what the display can do and then
+     * paints two colours is answered somewhere in these lines. */
+    static int vid_tr = -1, vid_n = 0;
+    int vid_log = 0;
+    u16 v_ax = 0, v_bx = 0, v_cx = 0, v_dx = 0;
+    if (vid_tr < 0) vid_tr = getenv("UEFIDOS_TRACE_VID") ? 1 : 0;
+    if (vid_tr && vid_n < 4000) {
+        vid_log = 1;
+        vid_n++;
+        v_ax = e->ax; v_bx = e->bx; v_cx = e->cx; v_dx = e->dx;
+    }
+#endif
     switch (ah) {
     case 0x00: {
         u16 want = (u16)(e->ax & 0xFF);
@@ -2205,18 +2219,43 @@ void int10_handler(Emu *e)
         if (want == 3 || want == 7 || want == 0) clear_screen(e);
         break;
     }
-    case 0x10: {                     /* palette (DAC) programming */
+    case 0x10: {                     /* palette (DAC/attribute) programming */
         u8 sub = (u8)(e->ax & 0xFF);
-        if (sub == 0x00 || sub == 0x10) {
+        if (sub == 0x00) {           /* set one palette register: BL, BH */
+            emu_ega_set_pal_reg(e, (int)(e->bx & 0xFF), (u8)(e->bx >> 8));
+        } else if (sub == 0x01) {    /* set overscan (border) colour: BH */
+            emu_ega_set_overscan((u8)(e->bx >> 8));
+        } else if (sub == 0x02) {    /* set all 16 + overscan: ES:DX, 17 bytes */
+            for (int i = 0; i < 16; i++)
+                emu_ega_set_pal_reg(e, i, emu_rb(e, e->es, (u16)(e->dx + i)));
+            emu_ega_set_overscan(emu_rb(e, e->es, (u16)(e->dx + 16)));
+        } else if (sub == 0x03) {    /* toggle intensity/blink: BL bit 0 */
+            /* the blink bit only decides whether attribute bit 7 is blink or
+             * bright; the renderer always treats it as bright */
+        } else if (sub == 0x07) {    /* read one palette register: BL -> BH */
+            e->bx = (u16)((e->bx & 0x00FF) |
+                          ((u16)emu_ega_get_pal_reg((int)(e->bx & 0xFF)) << 8));
+        } else if (sub == 0x08) {    /* read overscan -> BH */
+            e->bx = (u16)((e->bx & 0x00FF) |
+                          ((u16)emu_ega_get_overscan() << 8));
+        } else if (sub == 0x10) {
             emu_dac_write(e, (u8)(e->bx & 0xFF), (u8)(e->dx >> 8),
                           (u8)(e->cx >> 8), (u8)(e->cx & 0xFF));
-        } else if (sub == 0x12) {    /* set block of DAC registers: ES:DX */
+        } else if (sub == 0x12 || sub == 0x17) { /* set / get block of DAC regs */
             int n = e->cx;
             for (int i = 0; i < n; i++) {
-                u8 r = emu_rb(e, e->es, (u16)(e->dx + i * 3));
-                u8 g = emu_rb(e, e->es, (u16)(e->dx + i * 3 + 1));
-                u8 b = emu_rb(e, e->es, (u16)(e->dx + i * 3 + 2));
-                emu_dac_write(e, (u8)((e->bx + i) & 0xFF), r, g, b);
+                if (sub == 0x12) {
+                    u8 r = emu_rb(e, e->es, (u16)(e->dx + i * 3));
+                    u8 g = emu_rb(e, e->es, (u16)(e->dx + i * 3 + 1));
+                    u8 b = emu_rb(e, e->es, (u16)(e->dx + i * 3 + 2));
+                    emu_dac_write(e, (u8)((e->bx + i) & 0xFF), r, g, b);
+                } else {
+                    u8 rgb[3];
+                    emu_dac_read(e, (u8)((e->bx + i) & 0xFF), rgb);
+                    emu_wb(e, e->es, (u16)(e->dx + i * 3 + 0), rgb[0]);
+                    emu_wb(e, e->es, (u16)(e->dx + i * 3 + 1), rgb[1]);
+                    emu_wb(e, e->es, (u16)(e->dx + i * 3 + 2), rgb[2]);
+                }
             }
         } else if (sub == 0x15) {    /* read one DAC register -> DH=R CL=B CH=G? */
             u8 rgb[3];
@@ -2301,10 +2340,22 @@ void int10_handler(Emu *e)
         e->bx = (u16)(e->bx & 0xFF00);
         break;
     }
-    case 0x12:
+    case 0x12: {
+        /* AH=12h is the "alternate select" catch-all; BL=10h is the call that
+         * matters: get EGA configuration.  The answer has to include how much
+         * display memory the card has -- BH = display type (0 = colour),
+         * BL = memory in 64 KB units (0..3), CX = feature bits.  Replying
+         * "0 KB" made Windows 2.03's EGA driver paint the 640x350 screen with
+         * two colours (every fill a dither) instead of sixteen. */
         e->ax = (u16)((e->ax & 0xFF00) | 0x12);
-        e->bx = 0;
+        if ((e->bx & 0xFF) == 0x10) {
+            e->bx = 0x0003;             /* BH=0 colour, BL=3 -> 256 KB */
+            e->cx = 0x0009;             /* feature bits of a real EGA/VGA */
+        } else if ((e->bx & 0xFF) == 0x20) {
+            e->bx = (u16)(e->bx & 0xFF00); /* no alternate print screen */
+        }
         break;
+    }
     case 0x13: {
         int n = e->cx;
         u16 seg = e->es, off = e->bp;
@@ -2317,6 +2368,14 @@ void int10_handler(Emu *e)
     default:
         break;
     }
+#ifdef UEFIDOS_HOST
+    if (vid_log)
+        fprintf(stderr,
+                "[vid10] AX=%04X BX=%04X CX=%04X DX=%04X -> AX=%04X BX=%04X "
+                "CX=%04X DX=%04X at %04X:%04X\n",
+                v_ax, v_bx, v_cx, v_dx, e->ax, e->bx, e->cx, e->dx,
+                e->cs, e->ip);
+#endif
 }
 
 /* ------------------------------------------------------------------ */

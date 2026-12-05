@@ -504,6 +504,33 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.15.5) -- the video BIOS calls 2.03 makes, and the one it never makes.**
+`UEFIDOS_TRACE_VID=1` now prints every video BIOS call with the registers before
+and after, and a full 2.03 start-up turns out to make just eight interesting
+ones: get mode, set mode 6 for the splash, get mode, `AH=12h BL=10h` (get EGA
+configuration), get mode, set mode 10h, get mode. Three real BIOS gaps were
+closed: `AH=12h BL=10h` used to answer "colour display, **0 KB** of display
+memory" (Windows 2.03 masks that answer with `and bl,3 / cmp bl,3`) and now says
+256 KB with the EGA feature bits; `AH=10h` only had the DAC subfunctions and
+handled `AL=00` as a DAC write, so palette registers are now programmed
+properly (`AL=00/01/02/03/07/08/17`, with the sixteen attribute registers
+starting at the values a real BIOS leaves behind); and reading the attribute
+controller used to return a hard zero while it now follows the index/data
+flip-flop. Two new filters on the planar store trace --
+`UEFIDOS_TRACE_EGA_SKIP=<n>` and `UEFIDOS_TRACE_EGA_DIFF=1` -- finally show the
+paint rather than the 32 768-store fill, and it is dither all the way down:
+`86`, `AA`/`55`, `84`, `E7`, `E0`, written with write mode 0/2 and map mask `0Fh`
+so every plane gets the same byte and the index is only ever 0 or 15. A file-call
+trace on a clean image then shows the reason nothing ever changed: 2.03 opens
+`WIN200.BIN`, five `CON` handles, `WIN200.OVL` and `WIN.INI` -- **never a .DRV or
+a .FON** -- so it paints out of its own overlay, and the tree was hand-assembled
+instead of installed. Driving SETUP for real is worked out (`DOWN,DOWN,DOWN,ENTER`
+picks the hard-disk install, media in `C:\SETUP` with `[harddisk]` rewritten,
+`WIN.COM` comes out 10028 B instead of the media's 6990 B) but the install still
+stops on the printer screen and dies in a segment trap, which is the next thing
+to finish. Windows 1.01 and 1.04 are untouched by all of it and still paint
+their MS-DOS Executive perfectly.
+
 **Newest (1.15.4) -- the EGA cannot be switched off, and the paint idiom is one byte.**
 With the EGA personality hidden (`UEFIDOS_NOEGA=1`) Windows 2.03 writes *nothing*
 to any video memory -- A0000, B0000 and B8000 all come back empty and no graphics

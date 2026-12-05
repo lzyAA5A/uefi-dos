@@ -113,12 +113,23 @@ static void ega_write_byte(u32 off, u8 v)
      * state that decides them.  Guessing which write mode a driver uses has
      * cost several rounds; this prints it instead. */
     {
-        static long want = -1, done = 0;
+        static long want = -1, done = 0, skip = 0, seen = 0, diff = -1;
         if (want < 0) {
             const char *e = getenv("UEFIDOS_TRACE_EGA");
+            const char *k = getenv("UEFIDOS_TRACE_EGA_SKIP");
             want = e ? atol(e) : 0;
+            skip = k ? atol(k) : 0;
+            diff = getenv("UEFIDOS_TRACE_EGA_DIFF") ? 1 : 0;
         }
-        if (done < want) {
+        if (want > 0) {
+            /* UEFIDOS_TRACE_EGA_DIFF=1: hide the desktop dither fill (value 86,
+             * write mode 0, mask FF, map mask F) so the first lines printed are
+             * the driver drawing glyphs -- the fill loop alone is 32k stores. */
+            int show = 1;
+            if (diff && v == 0x86 && (g_ega_gc_mode & 3) == 0 &&
+                g_ega_bitmask == 0xFF && g_ega_map_mask == 0x0F) show = 0;
+            if (show) seen++;
+            if (show && seen > skip && done < want) {
             done++;
             fprintf(stderr, "[ega] w %04lX v=%02X wm=%d bm=%02X mm=%X "
                             "sr0=%02X sr1=%02X gc3=%02X lat=%02X%02X%02X%02X\n",
@@ -126,6 +137,7 @@ static void ega_write_byte(u32 off, u8 v)
                     g_ega_bitmask, g_ega_map_mask, g_ega_gc[0], g_ega_gc[1],
                     g_ega_gc[3], g_ega_latch[0], g_ega_latch[1],
                     g_ega_latch[2], g_ega_latch[3]);
+            }
         }
     }
 #endif
@@ -907,8 +919,24 @@ u16 emu_in_port(Emu *e, u16 port)
     case 0x3C5: return g_ega_sr[g_ega_seq_idx & 7];
     case 0x3CE: return g_ega_gc_idx;                /* graphics controller   */
     case 0x3CF: return g_ega_gc[g_ega_gc_idx & 15];
-    case 0x3C0: case 0x3C1:                         /* attribute controller  */
-        return (g_ega_attr_idx & 0x20) ? 0x00 : 0x00;
+    case 0x3C0: case 0x3C1:
+        /* The attribute controller has no real "read" on a stock EGA, but the
+         * index/data flip-flop does decide what comes back: with a data cycle
+         * armed the palette register answers, otherwise the index register.
+         * Answering a hard zero made drivers that probe the card believe the
+         * palette was all black. */
+        {
+            u8 v;
+            if (g_ega_attr_flip) {
+                u8 ix = (u8)(g_ega_attr_idx & 0x1F);
+                v = (ix < 16) ? g_ega_ac[ix] : g_ega_ac[16];
+                g_ega_attr_flip = 0;
+            } else {
+                v = g_ega_attr_idx;
+                g_ega_attr_flip = 1;
+            }
+            return v;
+        }
     case 0x3D4: return g_crtc_idx;
     case 0x3D5: return g_crtc_reg[g_crtc_idx & 31];
     case 0x3C8: return e->pal_index;
@@ -2331,8 +2359,36 @@ static void emu_ega_palette_reg(Emu *e, int idx, u8 color)
 
 static void emu_ega_palette(Emu *e)
 {
-    for (int i = 0; i < 16; i++) emu_ega_palette_reg(e, i, (u8)i);
+    /* the sixteen attribute palette registers a real BIOS leaves behind after
+     * a 350-line mode set: the standard EGA colours in the card's 6-bit
+     * secondary palette space (two bits per gun) */
+    static const u8 std_ac[16] = {
+        0x00, 0x02, 0x08, 0x0A, 0x20, 0x22, 0x24, 0x2A,
+        0x15, 0x17, 0x1D, 0x1F, 0x35, 0x37, 0x3D, 0x3F
+    };
+    for (int i = 0; i < 16; i++) {
+        g_ega_ac[i] = std_ac[i];
+        emu_ega_palette_reg(e, i, std_ac[i]);
+    }
+    g_ega_ac[16] = 0x00;            /* overscan */
 }
+
+/* INT 10h AH=10h programs the palette registers, and the registers are what
+ * the card displays, so they have to be writable and readable from there. */
+void emu_ega_set_pal_reg(Emu *e, int idx, u8 val)
+{
+    if (idx < 0 || idx > 15) return;
+    g_ega_ac[idx] = (u8)(val & 0x3F);
+    emu_ega_palette_reg(e, idx, (u8)(val & 0x3F));
+}
+
+int emu_ega_get_pal_reg(int idx)
+{
+    return (idx >= 0 && idx < 16) ? (int)g_ega_ac[idx] : 0;
+}
+
+void emu_ega_set_overscan(u8 val) { g_ega_ac[16] = val; }
+int emu_ega_get_overscan(void) { return (int)g_ega_ac[16]; }
 
 /* program-visible mode set (INT 10h AH=00); mode 3/7/0 fall back to text */
 void emu_set_video_mode(Emu *e, u16 mode)
@@ -2357,6 +2413,7 @@ void emu_set_video_mode(Emu *e, u16 mode)
             g_ega_gc_mode = 0;
             g_ega_bitmask = 0xFF;
             g_ega_attr_flip = 0;
+            g_ega_attr_idx = 0;
             e->cga_pal = 1;
             e->cga_bg = 0;
             e->cga_int = 0;

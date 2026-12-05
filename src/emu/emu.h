@@ -251,6 +251,11 @@ void emu_dac_read(Emu *e, u8 index, u8 out[3]);
 void emu_dac_write(Emu *e, u8 index, u8 r, u8 g, u8 b);
 void emu_video_flush(Emu *e);          /* repaint now (text mirror or framebuffer) */
 void emu_cga_palette(Emu *e);          /* rebuild DAC entries 0..3 for CGA modes */
+/* EGA attribute palette registers (INT 10h AH=10h and ports 3C0/3C1) */
+void emu_ega_set_pal_reg(Emu *e, int idx, u8 val);
+int  emu_ega_get_pal_reg(int idx);
+void emu_ega_set_overscan(u8 val);
+int  emu_ega_get_overscan(void);
 void emu_mouse_pump(Emu *e);           /* poll the host pointer, queue events */
 int  emu_mouse_available(void);
 

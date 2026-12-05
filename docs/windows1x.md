@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.15.4).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.15.5).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7071,3 +7071,116 @@ are genuinely static) and the attribute controller is still never programmed
 
 Verified: `--itest` 96 passed / 0 failed, host and EFI builds 0 warnings
 (BOOTX64.EFI 293030 B, BOOTIA32.EFI 284885 B).
+
+## Round 68 -- what Windows 2.03 asks the video BIOS, and what it never asks (1.15.5)
+
+The report was "the desktop is reachable now but the picture is garbled". Three
+photos from the real laptop and one host-harness frame agree byte for byte, so
+the defect is in what 2.03 draws, not in the way UEFI-DOS puts it on a panel.
+
+### Every video BIOS call 2.03 makes
+
+New host knob `UEFIDOS_TRACE_VID=1` (`src/emu/int21.c`, `int10_handler`) prints
+each call with the registers before and after. A full 2.03 start-up makes
+exactly eight interesting ones:
+
+```
+[vid10] AX=0F6D ... -> AX=5003 at 0E07:0089     ; WIN.COM: get mode (3)
+[vid10] AX=0006 ... -> AX=0006 at 0E07:00AA     ; set mode 6 (the splash)
+[vid10] AX=121E BX=0010 -> AX=1212 BX=0000 at 9CAD:00F5   ; get EGA config
+[vid10] AX=0F00 ... -> AX=5006 at 9CAD:008D     ; get mode (6)
+[vid10] AX=0010 ... -> AX=0010 at 9CAD:0093     ; set mode 10h (640x350x16)
+[vid10] AX=0F00 ... -> AX=5010 at 9CAD:0098     ; get mode (10h)
+```
+
+Everything else is `AH=0Eh` teletype output for the splash. Three real gaps
+were found and closed:
+
+* **`AH=12h` with `BL=10h` (get EGA configuration) was answered with zero**
+  (`BX=0`, i.e. "colour display, 0 KB of display memory"). The driver does
+  `and bl,3 / cmp bl,3` on that answer. Now it returns `BH=0` (colour),
+  `BL=3` (256 KB) and `CX=0009` (feature bits).
+* **`AH=10h` only had DAC subfunctions.** `AL=00` was even handled as a *DAC*
+  write, so a driver programming palette register 3 wrote DAC entry 3 instead.
+  `AL=00` (set one palette register), `AL=01` (overscan), `AL=02` (all sixteen
+  plus overscan from `ES:DX`), `AL=03` (intensity/blink) and `AL=07`/`AL=08`
+  (read back) are implemented now, and the sixteen attribute registers start
+  at the values a real BIOS leaves after a 350-line mode set
+  (`00 02 08 0A 20 22 24 2A 15 17 1D 1F 35 37 3D 3F`).
+* **Reading the attribute controller returned a hard zero** (ports `3C0`/
+  `3C1`). It now follows the index/data flip-flop and answers with the palette
+  register contents.
+
+Windows 1.01 and 1.04 are unaffected: after all three changes both still paint
+their MS-DOS Executive perfectly (`build/w1mid.png`, `build/w2mid.png`), and
+`--itest` is still 96 passed / 0 failed.
+
+### What the driver writes into the EGA aperture
+
+Two new filters on the planar store trace (`src/emu/emu.c`, all host only):
+
+* `UEFIDOS_TRACE_EGA_SKIP=<n>` -- ignore the first n stores. The desktop fill
+  alone is 32 768 stores, so every earlier capture showed nothing but the fill.
+* `UEFIDOS_TRACE_EGA_DIFF=1` -- hide the fill itself (value `86`, write mode 0,
+  bit mask `FF`, map mask `F`) and print only what makes the picture.
+
+With those, the whole vocabulary of the driver is visible. Its fills are
+*dithers*, not solid colours:
+
+| value | pixels lit of 8 | seen as |
+| --- | --- | --- |
+| `86` | 3 | desktop, rows 0-21 |
+| `AA` / `55` | 4 (alternating rows) | 50 % grey |
+| `84` | 2 | window body |
+| `E7` | 6 | file-list background |
+| `E0` | 3 (left) | border runs |
+
+and glyph strokes are written on top of those with `23 27 07 87 C7` on an `E7`
+ground. Every store uses write mode 0 or 2 with map mask `0Fh`, so all four
+planes receive the same byte and the composite index is only ever 0 or 15 --
+a two-colour driver approximating greys with patterns. Store histogram for a
+whole run: masks `ff=104934 00=6652 f8=1157`, write modes
+`w0=86307 w1=0 w2=57835 w3=0`, offsets `0..32767` with all 350 rows touched.
+The attribute controller is never written (`n=0`) and the CRTC is never
+programmed (`crtc09=00 crtc13=00 crtc17=00`), which is consistent with a driver
+that inherited its mode set from the BIOS and only paints.
+
+### The larger finding: no driver file is ever opened
+
+`UEFIDOS_TRACE_FILES=1` on a clean image (`build/w203p.img`, rebuilt from
+`F:\1231\_tmp\w203full`) shows the complete file traffic of a 2.03 start-up:
+
+```
+open "C:\WINDOWS\WIN200.BIN"   open "CON" x5   open "C:\WINDOWS\WIN.INI"
+open "C:\WINDOWS\WIN200.OVL" x3
+```
+
+No `DISPLAY.DRV`, no `SYSTEM.DRV`, no `GDI.EXE`, no `USER.EXE`, no `FONTS.FON`,
+and zero FCB opens. Everything 2.03 paints therefore comes out of the overlay
+it loaded, which is why every driver-swap experiment of Rounds 64-65 changed
+nothing at all: the files were never consulted.
+
+That points at the missing step: **the tree was assembled by hand, never
+installed by SETUP**, so `WIN.COM` is still the one from the flattened media
+(6990 B) rather than the one SETUP builds (10028 B). Driving SETUP on a hard
+disk is possible and was worked out this round:
+
+* The opening menu's first entry is the 1.2 MB diskette install, which fails
+  with `Error: Can't open WIN.CNF (FILES= may be too small or disk full)`.
+  `DOWN,DOWN,DOWN,ENTER` picks "Install on a hard disk", and SETUP then really
+  does copy files (trace: `open "c:\setup\KERNEL.EXE"` ...
+  `create "C:\WINDOWS\WIN200.BIN"`).
+* Media belongs in `C:\SETUP` with `SETUP.INF` `[harddisk]` rewritten to
+  `(1..9 = "c:\setup\")`, otherwise SETUP refuses with `It's impossible to
+  set up Windows in the current directory.`
+* A scripted run now reaches `Setup is installing files ...` and writes
+  `WIN.COM` (10028 B), `WIN200.BIN`, `SPOOLER.EXE`, `WINOLDAP.MOD/GRB`,
+  `CLIPBRD.EXE` and the applets into `C:\WINDOWS`, then stops on the printer
+  screen (`Install a printer or plotter I / Continue Setup C`) and dies in a
+  `[halt] segment trap at 0000:0017 ss:sp=14EA:2537` after
+  `[open-fail] C:\WINDOWS\MSDOS.EXE`. The source tree also carries the
+  1-byte `MSDOS.EXE` placeholder, so the install is not finished: that is the
+  next thing to fix, and until it is finished 2.03 keeps painting out of
+  `WIN200.OVL`.
+
+Verified: `--itest` 96 passed / 0 failed, host and EFI builds 0 warnings.
