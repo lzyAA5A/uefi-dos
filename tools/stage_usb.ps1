@@ -13,7 +13,11 @@ Set-Location 'F:\1231\UEFI-DOS'
 $stage = 'build\usb'
 $w101  = 'F:\1231\_tmp\win\w101mouse\WINDOWS'
 $w104  = 'F:\1231\_tmp\win104\tree\WINDOWS'
-$w203  = 'F:\1231\_tmp\w203full\WINDOWS'
+$w203  = 'F:\1231\_tmp\w203loo\WINDOWS'
+# 2.03 exits right after its splash often enough when SYSTEM.INI names
+# fonthi.fon that the tree staged here is the one that names the low-res
+# fonts; point $w203 at any other installed tree to experiment.
+if (-not (Test-Path $w203)) { $w203 = 'F:\1231\_tmp\w203full\WINDOWS' }
 
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path "$stage\EFI\BOOT", "$stage\TOOLS" -Force | Out-Null
