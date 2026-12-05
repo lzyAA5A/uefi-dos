@@ -504,6 +504,21 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.15.0) -- Windows 2.03 was running all along: EGA.** The blank screen
+after the 2.03 splash was not a hang.  The kernel was alive and painting its
+MS-DOS Executive, but it had set **EGA mode 10h (640x350x16)** -- and the emulator
+had no EGA, so the mode set fell through to the text path and every store to
+`A0000` landed in plain RAM, four colour planes overwriting each other.  A memory
+dump rendered as 640x350 one-bit-per-pixel shows the file list, six columns wide.
+UEFI-DOS now models the planar hardware: four 64 KB planes behind the aperture,
+the sequencer map mask, the graphics controller (set/reset, enable, data rotate,
+ALU function select, read map select, write mode, bit mask), the four latches and
+write mode 1, the attribute controller palette, and modes `0Dh`-`12h` rendered at
+up to 640x480.  Windows 2.03 now sets mode 10h, paints its 640x350 desktop and
+runs without the old loader trap; the menu bar is legible and the window body's
+glyphs still come out at the wrong vertical pitch, which is the next round's job.
+Windows 1.01 and 1.04 are unaffected (their CGA path is untouched).
+
 **Newest (1.14.3) -- Windows 2.03 stops crashing.** Two memory-block rules were
 missing: `minalloc`/`maxalloc` from the MZ header were ignored (every EXE was
 handed all of conventional memory, so `PSP:0002` said "I am 640 KB big"), and

@@ -41,6 +41,112 @@ static int irq_oldguard(void)
 #endif
 static u16 g_crtc_idx = 0;
 static u8  g_crtc_reg[32];
+
+/* attribute-controller palette register: EGA colour N is a 6-bit index into the
+ * standard 64-colour table (defined next to the VGA default palette far below,
+ * because the port layer above has to be able to call it) */
+static void emu_ega_palette_reg(Emu *e, int idx, u8 color);
+static void emu_ega_palette(Emu *e);
+
+/* ---- EGA / VGA planar memory ---------------------------------------------
+ * Modes 0Dh..12h do not paint a linear bitmap at A0000.  Four bit planes sit
+ * behind that same aperture, and a store lands only in the planes whose bit is
+ * set in the sequencer's map mask (3C5 index 2).  Nothing modelled that before
+ * 1.15.0, so a guest in an EGA mode wrote into plain RAM, the four planes
+ * overwrote each other, the mode set was treated as "unknown" and the screen
+ * stayed black -- which is exactly what Windows 2.03 did after its splash:
+ * its MS-DOS Executive was running and drawing a perfectly good desktop into
+ * memory that nobody displayed (the dump at A0000 shows the file list). */
+#define EGA_PLANE_SIZE 0x10000u
+static u8  g_ega_plane[4][EGA_PLANE_SIZE];
+static int g_ega_on;              /* an EGA graphics mode is current        */
+static u8  g_ega_map_mask = 0x0F; /* 3C5 index 2: write enable per plane     */
+static u8  g_ega_read_map;        /* 3CF index 4: plane a read returns       */
+static u8  g_ega_gc_mode;         /* 3CF index 5: write mode 0/1/2/3 bits    */
+static u8  g_ega_bitmask = 0xFF;  /* 3CF index 8: AND mask applied to value  */
+static u8  g_ega_seq_idx, g_ega_gc_idx, g_ega_attr_idx, g_ega_attr_flip;
+static u8  g_ega_sr[8];
+static u8  g_ega_gc[16];
+static u8  g_ega_out[640 * 480];  /* rendered palette indices, read by flush */
+
+/* The EGA write pipeline, in the order the hardware applies it: data rotate,
+ * then the ALU function, then the bit mask, per plane, with the set/reset unit
+ * able to override the data for the planes it is enabled on.  The four latches
+ * are loaded by every CPU read of the aperture, which is what write mode 1 --
+ * the blitter Windows uses to copy a bitmap -- replays into the planes. */
+static u8 g_ega_latch[4];
+
+static void ega_write_byte(u32 off, u8 v)
+{
+    u32 o = off & (EGA_PLANE_SIZE - 1u);
+    int wm = g_ega_gc_mode & 3;
+    u8 rot = (u8)(g_ega_gc[3] & 7);
+    u8 fn = (u8)((g_ega_gc[3] >> 3) & 3);
+    u8 set_reset = (u8)(g_ega_gc[0] & 0x0F);
+    u8 enable_sr = (u8)(g_ega_gc[1] & 0x0F);
+    u8 data = v;
+    if (wm == 1) {                    /* latch copy: the blitter's fast path */
+        for (int p = 0; p < 4; p++)
+            if (g_ega_map_mask & (1u << p)) g_ega_plane[p][o] = g_ega_latch[p];
+        return;
+    }
+    if (rot) data = (u8)((data >> rot) | (data << (8 - rot)));
+    for (int p = 0; p < 4; p++) {
+        u8 src, cur;
+        if (!(g_ega_map_mask & (1u << p))) continue;
+        if (wm == 2) {
+            /* the value's low nibble IS the colour and the mask is ignored */
+            src = (u8)((v & (1u << p)) ? 0xFF : 0x00);
+        } else {
+            /* everything else goes through the bit mask, so a set/reset plane
+             * only paints the pixels the mask leaves enabled -- that is how the
+             * driver overlays a glyph on the background it just read back */
+            if (wm == 3 || (enable_sr & (1u << p)))
+                src = (u8)((set_reset & (1u << p)) ? 0xFF : 0x00);
+            else
+                src = data;
+            src &= g_ega_bitmask;
+        }
+        cur = g_ega_plane[p][o];
+        switch (fn) {
+        case 1: g_ega_plane[p][o] = (u8)(src & cur); break;   /* AND */
+        case 2: g_ega_plane[p][o] = (u8)(src | cur); break;   /* OR  */
+        case 3: g_ega_plane[p][o] = (u8)(src ^ cur); break;   /* XOR */
+        default: g_ega_plane[p][o] = src; break;              /* replace */
+        }
+    }
+}
+
+/* A CPU read of the aperture loads all four latches and returns the plane the
+ * read-map register selects. */
+static u8 ega_read_byte(u32 off)
+{
+    u32 o = off & (EGA_PLANE_SIZE - 1u);
+    for (int p = 0; p < 4; p++) g_ega_latch[p] = g_ega_plane[p][o];
+    return g_ega_plane[g_ega_read_map & 3][o];
+}
+
+#ifdef UEFIDOS_HOST
+/* UEFIDOS_DUMP_EGA=<path>: write the four planes out at the end of a run so a
+ * rendered picture can be compared against what each plane really holds. */
+static void ega_dump_planes(void)
+{
+    const char *p = getenv("UEFIDOS_DUMP_EGA");
+    if (!p || !*p) return;
+    FILE *f = fopen(p, "wb");
+    if (!f) return;
+    fwrite(g_ega_plane, 1, sizeof(g_ega_plane), f);
+    fclose(f);
+    fprintf(stderr, "[ega] planes -> %s (map_mask=%02X gc_mode=%02X bitmask=%02X read_map=%u"
+            " sr04=%02X sr01=%02X gc00=%02X gc01=%02X gc03=%02X gc06=%02X)\n",
+            p, (unsigned)g_ega_map_mask, (unsigned)g_ega_gc_mode,
+            (unsigned)g_ega_bitmask, (unsigned)g_ega_read_map,
+            (unsigned)g_ega_sr[4], (unsigned)g_ega_sr[1],
+            (unsigned)g_ega_gc[0], (unsigned)g_ega_gc[1],
+            (unsigned)g_ega_gc[3], (unsigned)g_ega_gc[6]);
+}
+#endif
+
 static unsigned long g_io_ticks = 0;
 
 /* Where SS came from: a fatal exit inside module code while SS points at the
@@ -738,6 +844,12 @@ u16 emu_in_port(Emu *e, u16 port)
         return g_pic_imr;
     case 0x3DA:     /* VGA/EGA input status 1: alternate retrace bits */
         return (u16)((g_io_ticks & 1) ? 0x09 : 0x00);
+    case 0x3C4: return g_ega_seq_idx;               /* sequencer address     */
+    case 0x3C5: return g_ega_sr[g_ega_seq_idx & 7];
+    case 0x3CE: return g_ega_gc_idx;                /* graphics controller   */
+    case 0x3CF: return g_ega_gc[g_ega_gc_idx & 15];
+    case 0x3C0: case 0x3C1:                         /* attribute controller  */
+        return (g_ega_attr_idx & 0x20) ? 0x00 : 0x00;
     case 0x3D4: return g_crtc_idx;
     case 0x3D5: return g_crtc_reg[g_crtc_idx & 31];
     case 0x3C8: return e->pal_index;
@@ -854,6 +966,29 @@ void emu_out_port(Emu *e, u16 port, u16 val)
             g_pit_latch = pit_count_now();
             g_pit_lo_next = 0;
         }
+        break;
+    case 0x3C4: g_ega_seq_idx = (u8)(val & 7); break;
+    case 0x3C5:
+        g_ega_sr[g_ega_seq_idx & 7] = (u8)val;
+        if ((g_ega_seq_idx & 7) == 2) g_ega_map_mask = (u8)(val & 0x0F);
+        break;
+    case 0x3CE: g_ega_gc_idx = (u8)(val & 15); break;
+    case 0x3CF:
+        g_ega_gc[g_ega_gc_idx & 15] = (u8)val;
+        switch (g_ega_gc_idx & 15) {
+        case 4: g_ega_read_map = (u8)(val & 0x03); break;
+        case 5: g_ega_gc_mode = (u8)val; break;
+        case 8: g_ega_bitmask = (u8)val; break;
+        default: break;
+        }
+        break;
+    case 0x3C0:
+        /* The attribute port carries an index and then data; a flip-flop in the
+         * card decides which one it is (reading 3DA clears it as well). */
+        if (!g_ega_attr_flip) g_ega_attr_idx = (u8)(val & 0x1F);
+        else if ((g_ega_attr_idx & 0x0F) < 16)
+            emu_ega_palette_reg(e, g_ega_attr_idx & 0x0F, (u8)(val & 0x3F));
+        g_ega_attr_flip ^= 1;
         break;
     case 0x3D4: g_crtc_idx = (u16)(val & 0x1F); break;
     case 0x3D5: g_crtc_reg[g_crtc_idx & 31] = (u8)val; break;
@@ -1209,6 +1344,7 @@ static int g_dirty_all = 1;      /* the next repaint covers the whole frame */
 static int g_ptr_shown;          /* software arrow baked into the frame */
 static int g_ptr_x, g_ptr_y;
 
+
 static void video_mark_span(int y, int x0, int x1)
 {
     g_video_dirty = 1;
@@ -1227,6 +1363,22 @@ static void video_mark_span(int y, int x0, int x1)
 /* Record one byte written at linear address a (non-VRAM writes just return). */
 static void video_mark_addr(Emu *e, u32 a)
 {
+    if (g_ega_on && e->gfx_kind == 3 && a >= 0xA0000u && a < 0xB0000u) {
+        /* Planar modes: the offset inside one plane gives the row and the
+         * eight-pixel span, except for the banked 320/640x200 layouts where
+         * even rows live in the first 8 KB bank and odd rows in the second. */
+        u32 off = (a - 0xA0000u) & 0xFFFFu;
+        int bpr = (int)(((int)e->gfx_w + 7) / 8);
+        int y, x;
+        if (bpr < 1) bpr = 1;
+        if (e->video_mode == 0x0D || e->video_mode == 0x0E)
+            y = (int)((off & 0x1FFFu) / (u32)bpr) * 2 + (int)((off >> 13) & 1u);
+        else
+            y = (int)(off / (u32)bpr);
+        x = (int)(off % (u32)bpr) * 8;
+        video_mark_span(y, x, x + 8);
+        return;
+    }
     if (e->gfx_kind && a >= 0xB8000u && a < 0xB8000u + 0x4000u) {
         /* CGA bitmap: two 8 KB fields of 80 bytes per row; even rows in the
          * first field, odd rows in the second (see cga_expand_rows). */
@@ -1373,6 +1525,8 @@ u8 emu_rb(Emu *e, u16 seg, u16 off)
 {
     u32 a = lin_of(e, seg, off, 1);
     if (noram_lin(e, a)) return 0xFF;
+    if (g_ega_on && e->gfx_kind == 3 && a >= 0xA0000u && a < 0xB0000u)
+        return ega_read_byte(a - 0xA0000u);  /* the selected plane, not RAM */
     return e->mem[a];
 }
 
@@ -1381,6 +1535,8 @@ u8 emu_rb32(Emu *e, u16 seg, u32 off)
 {
     u32 a = lin_of(e, seg, off, 1);
     if (noram_lin(e, a)) return 0xFF;
+    if (g_ega_on && e->gfx_kind == 3 && a >= 0xA0000u && a < 0xB0000u)
+        return ega_read_byte(a - 0xA0000u);  /* the selected plane, not RAM */
     return e->mem[a];
 }
 #ifdef UEFIDOS_HOST
@@ -1442,6 +1598,11 @@ void emu_wb32(Emu *e, u16 seg, u32 off, u8 v)
     wwatch(e, a, v);                         /* 32-bit-offset stores are guest stores too */
 #endif
     watch_write(e, a, v);
+    if (g_ega_on && e->gfx_kind == 3 && a >= 0xA0000u && a < 0xB0000u) {
+        ega_write_byte(a - 0xA0000u, v);   /* planar store: map mask decides */
+        if (e->gfx_w) video_mark_addr(e, a); else g_video_dirty = 1;
+        return;
+    }
     e->mem[a] = v;
     if (e->gfx_w) video_mark_addr(e, a);
     else if (a >= 0xB8000u && a < 0xB8000u + 80u * 25u * 2u) g_video_dirty = 1;
@@ -1580,6 +1741,11 @@ void emu_wb(Emu *e, u16 seg, u16 off, u8 v)
     wwatch(e, a, v);
 #endif
     watch_write(e, a, v);
+    if (g_ega_on && e->gfx_kind == 3 && a >= 0xA0000u && a < 0xB0000u) {
+        ega_write_byte(a - 0xA0000u, v);   /* planar store: map mask decides */
+        if (e->gfx_w) video_mark_addr(e, a); else g_video_dirty = 1;
+        return;
+    }
     e->mem[a] = v;
     if (e->gfx_w) video_mark_addr(e, a);
     else if (a >= 0xB8000u && a < 0xB8000u + 80u * 25u * 2u) g_video_dirty = 1;
@@ -1805,6 +1971,34 @@ static void draw_pointer(Emu *e, u8 *fb, int w, int h, int record)
     }
 }
 
+/* Turn the four planes into palette indices for the flush path.  Modes 0Dh/0Eh
+ * keep the CGA banked layout (even rows in the first 8 KB, odd rows in the
+ * second); the hi-res modes are linear, one 80-byte run per scan line. */
+static void ega_render(Emu *e)
+{
+    int w = (int)e->gfx_w, h = (int)e->gfx_h;
+    int bpr;
+    int banked;
+    if (w <= 0 || h <= 0 || w > 640 || h > 480) return;
+    bpr = (w + 7) / 8;
+    banked = (e->video_mode == 0x0D || e->video_mode == 0x0E);
+    for (int y = 0; y < h; y++) {
+        u32 off = banked ? (u32)(y >> 1) * (u32)bpr + ((y & 1) ? 0x2000u : 0u)
+                         : (u32)y * (u32)bpr;
+        u8 *dst = g_ega_out + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x += 8) {
+            u32 o = (off + (u32)(x >> 3)) & (EGA_PLANE_SIZE - 1u);
+            u8 a = g_ega_plane[0][o], b = g_ega_plane[1][o];
+            u8 c = g_ega_plane[2][o], d = g_ega_plane[3][o];
+            for (int i = 0; i < 8 && x + i < w; i++) {
+                int bit = 7 - i;
+                dst[x + i] = (u8)(((a >> bit) & 1) | (((b >> bit) & 1) << 1) |
+                                  (((c >> bit) & 1) << 2) | (((d >> bit) & 1) << 3));
+            }
+        }
+    }
+}
+
 void emu_video_flush(Emu *e)
 {
     g_flush_count++;
@@ -1815,7 +2009,36 @@ void emu_video_flush(Emu *e)
         u8 *fb;
         pointer_mark(g_ptr_shown, g_ptr_x, g_ptr_y, w, h);
         pointer_mark(ptr_now, e->mouse_x, e->mouse_y, w, h);
-        if (e->gfx_kind) {
+        if (e->gfx_kind == 3) {
+#ifdef UEFIDOS_HOST
+            /* UEFIDOS_DUMP_EGA_FRAMES=<dir prefix>: one plane dump per flush, so
+             * a picture can be compared with the exact plane data behind it. */
+            {
+                static int ef_n = -1;
+                if (ef_n < 0)
+                    ef_n = getenv("UEFIDOS_DUMP_EGA_FRAMES") ? 0 : -2;
+                if (ef_n >= 0) {
+                    const char *pre = getenv("UEFIDOS_DUMP_EGA_FRAMES");
+                    char fn[512];
+                    snprintf(fn, sizeof fn, "%s.%05d.bin", pre, ef_n++);
+                    FILE *ff = fopen(fn, "wb");
+                    if (ff) { fwrite(g_ega_plane, 1, sizeof g_ega_plane, ff); fclose(ff); }
+                    fprintf(stderr, "[ega] frame %d mode=%02X mm=%02X wm=%02X bm=%02X rm=%u"
+                            " sr04=%02X gc00=%02X gc01=%02X gc03=%02X gc06=%02X crtc=%02X:%02X\n",
+                            ef_n, (unsigned)e->video_mode, (unsigned)g_ega_map_mask,
+                            (unsigned)(g_ega_gc_mode & 3), (unsigned)g_ega_bitmask,
+                            (unsigned)g_ega_read_map, (unsigned)g_ega_sr[4],
+                            (unsigned)g_ega_gc[0], (unsigned)g_ega_gc[1],
+                            (unsigned)g_ega_gc[3], (unsigned)g_ega_gc[6],
+                            (unsigned)g_crtc_reg[0x0C], (unsigned)g_crtc_reg[0x0D]);
+                }
+            }
+#endif
+            ega_render(e);
+            fb = g_ega_out;
+            g_cur_prev_n = 0;
+            draw_pointer(e, fb, w, h, 0);
+        } else if (e->gfx_kind) {
             cga_expand_into(e, g_expand, g_row_dirty, g_row_lo, g_row_hi, all);
             fb = g_expand;
             g_cur_prev_n = 0;
@@ -1909,6 +2132,11 @@ int emu_gfx_geometry(u16 mode, int *w, int *h)
     case 0x05:
                 *w = 320; *h = 200; return 1;
     case 0x06:  *w = 640; *h = 200; return 1;   /* CGA 640x200x2 */
+    case 0x0D:  *w = 320; *h = 200; return 2;   /* EGA 320x200x16 */
+    case 0x0E:  *w = 640; *h = 200; return 2;   /* EGA 640x200x16 */
+    case 0x0F:  *w = 640; *h = 350; return 2;   /* EGA 640x350x2  */
+    case 0x10:  *w = 640; *h = 350; return 2;   /* EGA 640x350x16 */
+    case 0x12:  *w = 640; *h = 480; return 2;   /* VGA 640x480x16 */
     case 0x13:  *w = 320; *h = 200; return 1;   /* VGA mode 13h */
     case 0x100: *w = 640; *h = 400; return 1;   /* VESA 640x400x8 */
     case 0x101: *w = 640; *h = 480; return 1;   /* VESA 640x480x8 */
@@ -1950,12 +2178,29 @@ void emu_cga_palette(Emu *e)
     }
 }
 
-/* 0 = linear 8bpp at A0000, 1 = CGA 2bpp at B8000, 2 = CGA 1bpp at B8000 */
+/* 0 = linear 8bpp at A0000, 1 = CGA 2bpp at B8000, 2 = CGA 1bpp at B8000,
+ * 3 = EGA/VGA planar at A0000 */
 static int gfx_kind_of(u16 mode)
 {
     if (mode == 0x04 || mode == 0x05) return 1;
     if (mode == 0x06) return 2;
+    if (mode >= 0x0D && mode <= 0x12) return 3;
     return 0;
+}
+
+/* EGA palette register: colour N comes from the standard 64-colour table */
+static void emu_ega_palette_reg(Emu *e, int idx, u8 color)
+{
+    if (idx < 0 || idx > 15) return;
+    const u8 *c = g_vga_default[color & 0x3F];
+    e->dac[idx * 3 + 0] = c[0];
+    e->dac[idx * 3 + 1] = c[1];
+    e->dac[idx * 3 + 2] = c[2];
+}
+
+static void emu_ega_palette(Emu *e)
+{
+    for (int i = 0; i < 16; i++) emu_ega_palette_reg(e, i, (u8)i);
 }
 
 /* program-visible mode set (INT 10h AH=00); mode 3/7/0 fall back to text */
@@ -1969,8 +2214,24 @@ void emu_set_video_mode(Emu *e, u16 mode)
         e->gfx_w = (u16)w;
         e->gfx_h = (u16)h;
         e->gfx_kind = gfx_kind_of(mode);
+        g_ega_on = (e->gfx_kind == 3);
         g_cur_prev_n = 0;
-        if (e->gfx_kind) {
+        if (e->gfx_kind == 3) {
+            /* planar modes: four planes behind A0000, sequencer/graphics
+             * registers back to their power-on values, sixteen standard
+             * colours in the attribute palette */
+            memset(g_ega_plane, 0, sizeof(g_ega_plane));
+            g_ega_map_mask = 0x0F;
+            g_ega_read_map = 0;
+            g_ega_gc_mode = 0;
+            g_ega_bitmask = 0xFF;
+            g_ega_attr_flip = 0;
+            e->cga_pal = 1;
+            e->cga_bg = 0;
+            e->cga_int = 0;
+            emu_dac_reset(e);
+            emu_ega_palette(e);
+        } else if (e->gfx_kind) {
             memset(e->mem + 0xB8000, 0, 0x4000);   /* CGA bitmap window */
             e->cga_pal = 1;
             e->cga_bg = 0;
@@ -2001,6 +2262,7 @@ void emu_set_video_mode(Emu *e, u16 mode)
     e->gfx_w = 0;
     e->gfx_h = 0;
     e->gfx_kind = 0;
+    g_ega_on = 0;
     g_cur_prev_n = 0;
     e->mem[0x449] = (u8)((mode == 7) ? 7 : 3);
     e->mem[0x44A] = 80;
@@ -6977,7 +7239,10 @@ int emu_run(Emu *e)
         /* UEFIDOS_DUMP_MEM=<path>: write the low 640 KB as the program ends.
            Comparing this with a real-DOS pmemsave dump is how compatibility
            differences are located. */
-        const char *dm = getenv("UEFIDOS_DUMP_MEM");
+    #ifdef UEFIDOS_HOST
+    ega_dump_planes();
+#endif
+    const char *dm = getenv("UEFIDOS_DUMP_MEM");
         if (dm && *dm) {
             FILE *f = fopen(dm, "wb");
             if (f) {

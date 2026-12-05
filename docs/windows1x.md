@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.14.3).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.15.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6691,3 +6691,60 @@ Windows 1.01 and Windows 1.04 both still reach their MS-DOS Executive desktops
 (idle loop `AH=4F`/`AH=1A`) after the allocation change, with frames captured.
 `--itest`: 96 passed / 0 failed.  Host and EFI builds: 0 warnings.
 
+## Round 63 -- Windows 2.03 was running all along: the EGA planes nobody displayed (1.15.0)
+
+Round 62 ended with the kernel alive, the splash drawn, the screen then blank, and
+an idle loop that turned out to be a full enumeration of `\WINDOWS` -- the MS-DOS
+Executive listing its own directory.  The desktop was there.  It was being painted
+somewhere the emulator never looked.
+
+**The evidence.** A one-megabyte memory snapshot from the end of a run has 21959
+non-zero bytes in `A0000..AFFFF` and nothing at all in `B8000..BFFFF`.  Rendering
+that block as 640x350, one bit per pixel, produces the file list: `ATTDC.DRV`,
+`CALENDAR.EXE`, `CONTROL.EXE`, six columns of it, with the menu bar and the
+scrollbar in place.  The guest had called `INT 10h AH=00` with `AL=10h` -- EGA
+640x350x16 -- and `emu_gfx_geometry()` did not know that mode, so
+`emu_set_video_mode()` took its *text* path: it restored the 80x25 console (the
+`gfx: back to 80x25 text mode` line in every log) and every following store to
+`A0000` landed in plain RAM, the four colour planes overwriting each other.
+
+**What was missing.** EGA/VGA planar memory.  Implemented in `src/emu/emu.c`:
+
+* four 64 KB planes behind the `A0000` aperture (`g_ega_plane[4][0x10000]`), with
+  the sequencer's **map mask** (`3C5` index 2) deciding which planes a store
+  reaches;
+* the graphics controller (`3CE`/`3CF`): set/reset (0), enable set/reset (1),
+  data rotate and the ALU function select (3), read map select (4), mode (5) and
+  the bit mask (8);
+* the four **latches**, loaded by every CPU read of the aperture, and **write mode
+  1** replaying them into the planes -- the path a blitter uses;
+* the attribute controller (`3C0`, index and data separated by a flip-flop) with
+  its sixteen palette registers, each a 6-bit index into the standard 64-colour
+  table;
+* modes `0Dh` (320x200x16), `0Eh` (640x200x16), `0Fh` (640x350 mono),
+  `10h` (640x350x16) and `12h` (640x480x16), rendered by `ega_render()`, which
+  converts the planes into palette indices for the existing flush path -- with
+  the CGA-style banked layout for `0Dh`/`0Eh` and a linear 80-byte row for the
+  hi-res modes.
+
+**One hardware detail that mattered.** In **write mode 2** the low four bits of the
+stored value *are* the colour and the bit-mask register is ignored by the card.
+Windows' driver leaves that register at `00h` because it never uses it there;
+honouring it turned every fill into a black block.
+
+**Where 2.03 stands now.** It sets mode `10h`, paints the 640x350 desktop, and
+runs two hundred million steps without the loader trap of Rounds 55-62.  The menu
+bar renders legibly (`File  Special  Window`); the window body's glyphs are still
+drawn at the wrong vertical pitch -- the driver's own register state at that
+moment reads write mode 0, map mask `0Fh`, bit mask `FFh`, so it is writing one
+monochrome mask into all four planes and the residual defect is in how those
+stores land, not in the mode set.  That is the next round's work.
+
+**Debug knobs added** (host builds): `UEFIDOS_DUMP_EGA=<file>` writes the four
+planes at the end of a run; `UEFIDOS_DUMP_EGA_FRAMES=<prefix>` writes one plane
+dump per flush *and* prints `[ega] frame N mode=.. mm=.. wm=.. bm=.. sr04=.. gc..`
+so a picture can be compared with the exact register state behind it.
+
+**Verified**: `--itest` 96 passed / 0 failed; Windows 1.01 and 1.04 still reach
+their MS-DOS Executive desktops with the pointer (their CGA path is untouched --
+the new code only answers modes 0Dh..12h).
