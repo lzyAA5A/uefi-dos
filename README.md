@@ -504,6 +504,22 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.14.2) -- a mouse the firmware enumerates and never feeds.** In a
+virtual machine the pointer did not move at all while the keyboard was fine,
+and the probe in that VM showed the whole story: both `SimplePointer` and
+`AbsolutePointer` exist, `GetState` succeeds 3294 times, and nothing is ever
+reported.  Two things came out of it.  `plat_mouse_poll()` now pumps firmware
+events (a 2 ms timer plus one `RestoreTPL(RaiseTPL(TPL_HIGH_LEVEL))` per poll),
+because firmware input drivers produce their state in callbacks at
+`TPL_CALLBACK` and those only run when the TPL drops -- a program that never
+leaves its loop never lets them.  And the absolute-pointer path no longer drops
+a device whose Mode block has a useless range: buttons are latched before the
+range is judged, and the deltas fall back to one count per half-count.  Honest
+scope: the QEMU harness could not inject motion into that mouse at all (QMP
+`input-send-event` routes to the current console, and naming the device gives
+`DeviceNotFound`), so whether a VM pointer now moves is the virtual machine's
+verdict, not ours.
+
 **Newest (1.14.1) -- the break code nobody sent.** One press of the Down arrow in
 Windows 1.01's Notepad scrolled many lines, and the cause was ours: when a guest
 installs its own INT 9 handler (the Windows 1.x/2.x keyboard driver does), the

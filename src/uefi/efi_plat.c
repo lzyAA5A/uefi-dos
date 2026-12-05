@@ -468,6 +468,40 @@ static int live_buttons(int *live_count)
     return v;
 }
 
+/* ---- firmware event pump -------------------------------------------------
+ * Input from a firmware driver (OVMF's USB mouse, a laptop touchpad HID
+ * driver) is produced inside a timer callback registered at TPL_CALLBACK.
+ * Those callbacks only run when the firmware's TPL is dropped below their
+ * level, which a program that never leaves its own loop never allows -- so
+ * the protocol is enumerated, GetState succeeds, and it never has anything
+ * to report.  Raising to HIGH_LEVEL and dropping back to the application
+ * level dispatches every notify that has become ready; the 2 ms timer keeps
+ * fresh ones coming.  Very cheap: once per poll, and polls are paced by the
+ * emulator's wall clock (about 500 a second). */
+#define FW_TPL_APPLICATION 4u
+#define FW_TPL_CALLBACK    8u
+#define FW_TPL_HIGH_LEVEL  31u
+#define FW_EVT_TIMER       0x80000000u
+#define FW_TIMER_PERIODIC  1u
+
+static void *g_fw_pump_ev;   /* EFI_EVENT: a pointer-sized handle */
+static unsigned g_fw_pumps;
+
+static void fw_pump_events(void)
+{
+    if (!g_fw_pump_ev) {
+        if (gBS->CreateEvent(FW_EVT_TIMER, FW_TPL_CALLBACK, NULL, NULL,
+                            &g_fw_pump_ev) != EFI_SUCCESS) {
+            g_fw_pump_ev = NULL;
+            return;
+        }
+        gBS->SetTimer(g_fw_pump_ev, FW_TIMER_PERIODIC, 20000);  /* 2 ms */
+    }
+    gBS->RestoreTPL(gBS->RaiseTPL(FW_TPL_HIGH_LEVEL));
+    gBS->CheckEvent(g_fw_pump_ev);
+    g_fw_pumps++;
+}
+
 int plat_mouse_poll(int *dx, int *dy, int *buttons)
 {
     EFI_SIMPLE_POINTER_STATE st;
@@ -478,6 +512,7 @@ int plat_mouse_poll(int *dx, int *dy, int *buttons)
     if (!dx || !dy || !buttons) return 0;
     if (plat_mouse_present()) {
         int btns;
+        fw_pump_events();   /* let the firmware driver produce input */
         int changed;
         int best = -1, bestmag = 0;
         int rdx = 0, rdy = 0;
@@ -572,14 +607,22 @@ int plat_mouse_poll(int *dx, int *dy, int *buttons)
                     miny = g_abs_list[i]->Mode->MinimumY;
                     maxy = g_abs_list[i]->Mode->MaximumY;
                 }
-                /* A Mode block with an empty or absurd range produces a scale
-                 * factor of thousands and a pointer that teleports.  Demand a
-                 * sane range before believing any of it. */
-                if (maxx <= minx || maxy <= miny) continue;
-                spanx = maxx - minx + 1;
-                spany = maxy - miny + 1;
-                if (spanx < 64 || spany < 64) continue;
+                /* Buttons first, before any judgement about the range.  Some
+                 * firmware publishes a Mode block with a useless range -- a
+                 * tablet handle reporting 0..0 x 0..65536 was measured under
+                 * OVMF -- yet its buttons are real, and they used to be thrown
+                 * away together with the range. */
                 dev_buttons(MOUSE_MAX_DEV + i, (int)(ast.ActiveButtons & 3u));
+                /* An empty or absurd range would produce a scale factor of
+                 * thousands and a pointer that teleports, so such a range is
+                 * not believed -- but the device is NOT dropped for it: its
+                 * raw coordinate deltas are then used one count to one
+                 * half-count, the unit a relative device reports, which keeps
+                 * a tablet-style device usable instead of dead. */
+                spanx = (maxx > minx) ? (maxx - minx + 1) : 0;
+                spany = (maxy > miny) ? (maxy - miny + 1) : 0;
+                if (spanx < 64) spanx = 1280;
+                if (spany < 64) spany = 1280;
                 if (!g_abs_have_last[i]) {
                     g_abs_have_last[i] = 1;
                     g_abs_last_x[i] = ast.CurrentX;

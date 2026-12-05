@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.14.1).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.14.2).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6564,3 +6564,66 @@ Honest scope: the *mechanism* is verified at the driver boundary. Whether Notepa
 now moves exactly one line per press is the user's test on the real laptop --
 that is the whole point of the fix, and reporting it as verified without that
 would be the kind of claim this file has had to retract before.
+
+## Round 61 -- a mouse the firmware enumerates and never feeds (1.14.2)
+
+Reported from a virtual machine: *in the VM the pointer does not move at all,
+while the keyboard is fine.* The host harness has no such problem and neither
+does the ASUS laptop, so the question was what a firmware does differently.
+
+### What the VM actually does
+
+`build/qemu_mouse_test.ps1` boots the staged stick under QEMU + OVMF with an
+emulated USB mouse, AUTOEXEC runs the shell `MOUSE` probe, and QMP injects
+motion and clicks.  The probe's own verdict, in full:
+
+```
+mouse: simple-pointer=1 (polling)  absolute-pointer=1 (polling)
+  dev 0: simple-pointer  moves=0 last=0,0 raw=0,0  btn=-1 chg=0 [not proven]
+  dev 1: absolute-pointer moves=0 last=0,0  btn=-1 chg=0 [not proven]  range 0..0 x 0..65536
+  0 events / 0 moving, total 0,0 buttons 0        (ten times)
+mouse: 3294 polls
+mouse: silence -- no counts at all.
+```
+
+Both protocols are there, `GetState` succeeds 3294 times and never once has
+anything to report.  Two separate conclusions came out of chasing it:
+
+1. **The injection never reached the device.** `input-send-event` without a
+   `device` argument goes to the current console's input, and with
+   `-display none` that is not this USB mouse: naming the device
+   (`"device":"usbmouse"`) gives `Property 'qemu-fixed-text-console.device' not
+   found`, and the QOM path (`/machine/peripheral/usbmouse`) gives
+   `{"error": {"class": "DeviceNotFound"}}`.  So this QEMU build could not be
+   made to move that mouse at all, and **the harness can neither confirm nor
+   refute a VM mouse bug**.  Recorded here so the next round does not spend
+   another hour on it.
+2. **Our absolute-pointer path threw devices away too eagerly.** The handle
+   above reports a Mode block of `0..0 x 0..65536`; the range test
+   (`spanx < 64 || spany < 64` -> `continue`) dropped the device *before*
+   its buttons were even latched, so a tablet-style device with a sloppy Mode
+   block was both unmovable **and** unclickable.  Fixed: buttons are latched
+   first, and an unusable range now falls back to using the raw coordinate
+   deltas one count to one half-count instead of dropping the device.
+
+### The event pump, and what it did not fix
+
+Firmware input drivers run their polling in a timer callback registered at
+`TPL_CALLBACK`, and callbacks at that level only run when the firmware's TPL
+drops below it -- which a program that never leaves its own loop never allows.
+`plat_mouse_poll()` now calls `fw_pump_events()`, which creates a 2 ms periodic
+event and does `RestoreTPL(RaiseTPL(TPL_HIGH_LEVEL))` once per poll, so queued
+notifies run.  Under OVMF this changed nothing (still `0 events`), which is
+consistent with conclusion 1 above: nothing was being injected in the first
+place.  It is kept because the mechanism is real on other firmware, and because
+it costs one TPL round-trip per poll (polls are paced to ~500/s).
+
+### What is verified, and what is not
+
+* Host harness, host build and EFI build 0 warnings, `--itest` 96 passed / 0
+  failed.
+* The `MOUSE` probe still reports truthfully under OVMF, and now distinguishes
+  "range useless but buttons real" from "silence".
+* **Not verified: that a VM pointer now moves.** The virtual machine has to be
+  the judge, with the probe's four lines as the evidence.
+
