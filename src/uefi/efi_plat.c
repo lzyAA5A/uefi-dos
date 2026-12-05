@@ -1170,6 +1170,7 @@ int plat_boot_blockdev(blockdev *bd)
 
 /* ---- graphics modes ------------------------------------------------ */
 static EFI_GRAPHICS_OUTPUT *g_gop;
+static int g_gfx_smooth;           /* 2x2 box smoothing on upscale    */
 static UINT32 g_gfx_scale = 1;     /* horizontal integer upscale        */
 static UINTN g_gfx_vy_num = 1;    /* vertical scale = vy_num / vy_den  */
 static UINTN g_gfx_vy_den = 1;
@@ -1348,6 +1349,9 @@ static void gfx_pal_build(const u8 *dac, int bgr)
     }
 }
 
+void plat_gfx_smooth(int on) { g_gfx_smooth = on ? 1 : 0; }
+int  plat_gfx_smooth_get(void) { return g_gfx_smooth; }
+
 void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
                                const u8 *rows, const u16 *lo, const u16 *hi, int all)
 {
@@ -1402,8 +1406,24 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
                 continue;
             }
             u8 *dst = base + roff;
+            const u8 *row2 = (y + 1 < h) ? (row + w) : row;
             for (int x = x0; x < x1; x++) {
                 u32 px = gfx_pal[row[x]];
+                if (g_gfx_smooth) {
+                    /* average the 2x2 source neighbourhood: a 50% dither
+                     * becomes a flat grey, exactly what the phosphor did */
+                    int xr = (x + 1 < w) ? 1 : 0;
+                    u32 a = gfx_pal[row[x]];
+                    u32 b = gfx_pal[row[x + xr]];
+                    u32 c = gfx_pal[row2[x]];
+                    u32 d = gfx_pal[row2[x + xr]];
+                    u32 r = (((a >> 16) & 0xFF) + ((b >> 16) & 0xFF) +
+                             ((c >> 16) & 0xFF) + ((d >> 16) & 0xFF)) >> 2;
+                    u32 g = (((a >> 8) & 0xFF) + ((b >> 8) & 0xFF) +
+                             ((c >> 8) & 0xFF) + ((d >> 8) & 0xFF)) >> 2;
+                    u32 bl = ((a & 0xFF) + (b & 0xFF) + (c & 0xFF) + (d & 0xFF)) >> 2;
+                    px = (r << 16) | (g << 8) | bl;
+                }
                 for (UINTN rx = 0; rx < sc; rx++) {
                     *(u32 *)(void *)dst = px;
                     dst += 4;

@@ -519,6 +519,10 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
     plat_video_gfx_show(fb, w, h, dac);
 }
 
+static int g_host_smooth;
+void plat_gfx_smooth(int on) { g_host_smooth = on ? 1 : 0; }
+int  plat_gfx_smooth_get(void) { return g_host_smooth; }
+
 void plat_video_text(void)
 {
     if (!g_gfx_on) return;

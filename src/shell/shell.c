@@ -1101,6 +1101,25 @@ static int dispatch(char *line)
     if (ci_equal(cmd, "MOUSE")) return cmd_mouse(arg);
     if (ci_equal(cmd, "CLOCK")) return cmd_clock(arg);
     if (ci_equal(cmd, "MEM8")) return cmd_mem8(arg);
+    if (ci_equal(cmd, "SMOOTH")) {
+        /* SMOOTH [ON|OFF] -- average the upscaled picture with its right and
+         * lower neighbour.  Windows 2.03's EGA driver paints its greys as 50%
+         * dithers; at 4x upscale that looks like stripes, while the CRT it was
+         * written for showed grey.  Nothing else is affected: the guest still
+         * gets the same pixels. */
+        const char *a = arg;
+        while (*a == ' ' || *a == '\t') a++;
+        int v = plat_gfx_smooth_get();
+        if (!*a) {
+            plat_puts(v ? "smooth: ON  (upscale averages 2x2, greys become flat)\n"
+                        : "smooth: OFF (upscale repeats pixels, text stays sharp)\n");
+            return FAT_OK;
+        }
+        v = ci_equal(a, "ON") || ci_equal(a, "YES") || ci_equal(a, "1");
+        plat_gfx_smooth(v);
+        plat_puts(v ? "smooth: ON\n" : "smooth: OFF\n");
+        return FAT_OK;
+    }
     if (ci_equal(cmd, "CLS")) {
         plat_puts("\x1b[2J\x1b[H");
         return FAT_OK;

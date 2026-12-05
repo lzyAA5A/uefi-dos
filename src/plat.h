@@ -92,6 +92,13 @@ void plat_video_gfx_show(const u8 *fb, int w, int h, const u8 *dac);
  * that instead of 640x200 scaled pixels is what keeps the display quick. */
 void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
                                const u8 *rows, const u16 *lo, const u16 *hi, int all);
+/* 2x2 box smoothing of the upscaled picture.  Windows 2.03's EGA driver
+ * paints light grey as a 50% dither; at 4x upscale on a modern panel that
+ * dither reads as stripes, while a real EGA monitor blurred it into grey.
+ * SMOOTH=ON (CONFIG.SYS) or the shell command SMOOTH turns the average back
+ * on; the default is off, so text stays pixel-sharp. */
+void plat_gfx_smooth(int on);
+int  plat_gfx_smooth_get(void);
 void plat_video_text(void);
 
 /* 8x8 bitmap font (printable ASCII 0x20..0x7E) used by the INT 10h text

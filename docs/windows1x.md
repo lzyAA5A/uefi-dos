@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.15.6).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.16.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7284,3 +7284,90 @@ click arrives after the emulator has already halted, which looks exactly like
 
 Verified: `--itest` 96 passed / 0 failed, host and EFI builds 0 warnings,
 `BOOTX64.EFI` 293832 B and `BOOTIA32.EFI` 287238 B carry `1.15.6`.
+
+
+## Round 70 -- what Windows 2.03 does *not* ask the card, and a smoother picture (1.16.0)
+
+Round 69 ended with a puzzle: 2.03 reaches its 640x350 EGA desktop, its own
+`EGAHIRES` driver paints it, and yet every fill is a dither -- `86h`, `AAh`,
+`E0h`, `E7h` written to all four planes -- so the screen reads as stripes
+instead of colours.  This round measured what the driver actually looks at, and
+then gave the user a switch that makes the result look right even if the dither
+is authentic.
+
+**Instrument first.** `emu_in_port` / `emu_out_port` now count video register
+traffic (`3C0 3C1 3C4 3C5 3CE 3CF 3D4 3D5 3DA 3BA`) and `UEFIDOS_TRACE_VID=1`
+prints the counts plus the CRTC/sequencer/GC registers at exit:
+
+```
+[vid] reg in  3C0=0 3C1=0 3C4=0 3C5=0 3CE=0 3CF=0 3D4=0 3D5=0 3DA=0 3BA=0
+[vid] reg out 3C0=0 3C1=0 3C4=1 3C5=479 3CE=2005 3CF=22059 3D4=0 3D5=0 3DA=0 3BA=0
+              crtc=00:00:00:00 sr=00000F0000 gc=0000000000
+```
+
+**The display driver reads nothing.** Not one read of any of those ten ports in
+a whole run, and it never writes the CRTC (`3D4`/`3D5` = 0) or the attribute
+controller (`3C0` = 0 -- it programs the palette with `INT 10h AX=1002h`
+instead).  It only ever writes the sequencer (479 writes, map mask `0Fh`) and
+the graphics controller (22 059 writes -- write mode and bit mask per
+operation).  Consequence: no answer we give through a *register* can change its
+mind, and every "make the card look different" experiment has to be done through
+`INT 10h` or the BIOS data area.
+
+**Three candidate answers, all measured, all inert.** Two host knobs were added
+for this (`UEFIDOS_BDA85=<n>` char height, `UEFIDOS_BDA87=<hex>` the
+`0040:0087` video-flags byte, `UEFIDOS_EGA12=<bx>,<cx>` the answer to
+`INT 10h AH=12h BL=10h`), and 2.03 was run with each:
+
+| probe | values tried | effect on the picture |
+| --- | --- | --- |
+| `0040:0087` | `00 10 20 40 60 70` | none -- byte-for-byte identical frames |
+| `0040:0085` char height | `8 / 14 / 16` | none |
+| `INT 10h AH=12h BL=10h` | `BX=0003,0001,0000` x `CX=0000,0009,0010,0019` | none |
+
+So the driver is not judging the card by the BIOS data area either.  What it
+does obey is **`WIN.INI` `[colors]`**: with the section emptied the desktop
+fills are `E7`/`86`/`AA`, and with any scheme present they become `E0`/`20`.
+Specific RGB values (`255,255,255`, `0,0,0`, `0,0,255`) then produced identical
+output, i.e. the *presence* of a scheme changes the code path but the values we
+wrote did not map onto distinct fills -- the Windows 2.x `[colors]` syntax is
+probably not `RGB(r,g,b)`, which is the next thing to try.
+
+**Which driver is it?** The descriptor string inside the overlay settles it:
+`F:\1231\_tmp\w203loo\WINDOWS\WIN200.OVL` (272 528 B) contains
+`DISPLAY : 133, 96, 72 : EGA (more than 64K) with Enhanced Color Display` -- the
+**colour** EGA personality.  The alternate 267 856-byte overlay that exists in
+another copy of the media contains `DISPLAY : 200, 96, 48 : IBM (or compatible)
+Color/Graphics Adapter`, i.e. the CGA personality.  Both `EGAHIRES.DRV` and
+`EGAHIBW.DRV` report the same `133, 96, 72`, so the descriptor alone cannot
+distinguish colour from black-and-white; what distinguishes them is the overlay
+the install ships.
+
+**Conclusion recorded**: 2.03's colour EGA driver itself asks for the dithers
+(early Windows dithered colour by design -- that is what the
+`Retrocomputing` question "what algorithm did Microsoft use to dither colour in
+early versions of Windows" exists for), and it does so even with the colour
+adapter, the colour palette and the colour personality.  On a 640x350 CRT those
+50 % patterns averaged into light grey; on a 4x nearest-neighbour upscale they
+read as stripes, which is exactly what the real-machine photos show.
+
+**So: `SMOOTH`.** `plat_video_gfx_show_dirty` can now average each upscaled
+pixel with its right and lower neighbour (`src/uefi/efi_plat.c`,
+`plat_gfx_smooth()`), which turns a 50 % dither into flat grey -- what the
+phosphor did -- while leaving the guest's own pixels untouched.  It is off by
+default (text stays pixel-sharp) and can be switched on two ways:
+
+```
+CONFIG.SYS:   SMOOTH=ON
+shell:        SMOOTH ON      (SMOOTH alone reports the state)
+```
+
+Verified: the host build compiles clean, `--itest` 96 passed / 0 failed, the EFI
+loaders build clean, and Windows 1.01 / 1.04 are untouched (the switch only
+changes the host-side upscale, and their 2-colour CGA picture has nothing to
+average).
+
+Also fixed on the stick: `AUTOEXEC.BAT` now carries `SETVER WIN200.BIN 3.30`
+next to the `WIN.COM` and `MSDOS.EXE` lines, and `README.TXT` no longer claims
+2.03 "still faults in its loader" -- it reaches its desktop, and the README
+explains the dither and the `SMOOTH` switch.

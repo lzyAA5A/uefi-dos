@@ -504,6 +504,32 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.16.0) -- Windows 2.03's dither, and a switch that undoes it.** The
+previous round ended with 2.03 painting every fill as a dither.  This round
+measured what its display driver actually looks at, and the answer is
+"nothing": not one read of any video register (`3C0`-`3CF`, `3D4`-`3DF`) in a
+whole run, no CRTC programming, no attribute-controller programming -- only
+sequencer and graphics-controller writes, plus the palette through
+`INT 10h AX=1002h`.  The BIOS data bytes that a display driver normally uses
+(`0040:0085` character height, `0040:0087` video flags) and the
+`INT 10h AH=12h BL=10h` "get EGA configuration" answer were swept too
+(six flag values, three character heights, four `CX` variants including a
+monochrome `BH=1`): every combination produced byte-for-byte identical frames.
+The overlay the install ships answers the personality question instead --
+`WIN200.OVL` (272 528 B) carries `DISPLAY : 133, 96, 72 : EGA (more than 64K)
+with Enhanced Color Display`, the colour EGA driver -- so 2.03's own colour
+driver is asking for the 50 % patterns, which is what early Windows did; a
+640x350 CRT averaged them into grey, a 4x nearest-neighbour upscale shows them
+as stripes.  Hence the new **`SMOOTH`** switch: `SMOOTH=ON` in `CONFIG.SYS` or
+`SMOOTH ON` at the shell makes the upscaler average each pixel with its right
+and lower neighbour, so dithers become flat grey and the desktop reads the way
+the monitor of 1987 showed it.  Off by default, so text stays pixel-sharp, and
+Windows 1.01 / 1.04 are unaffected.  The round also brought the video-register
+counters (`UEFIDOS_TRACE_VID`), the three override knobs
+(`UEFIDOS_BDA85`, `UEFIDOS_BDA87`, `UEFIDOS_EGA12`), `SETVER WIN200.BIN 3.30`
+on the stick's `AUTOEXEC.BAT`, and a stick `README.TXT` that no longer claims
+2.03 fails in its loader.
+
 **Newest (1.15.6) -- the palette that read past its own table.** An EGA palette
 register holds a **six-bit colour**, two bits per gun, and `emu.c` looked it up
 in the sixteen-entry CGA table: every register above 15 read 141 bytes past the

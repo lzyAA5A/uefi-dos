@@ -1825,6 +1825,14 @@ void dos_read_config_sys(void)
             if (v < 1) v = 1;
             if (v > 16) v = 16;
             g_mouse_speed = v;
+        } else if (strcmp(key, "SMOOTH") == 0) {
+            /* SMOOTH=ON  -- average each upscaled pixel with its right and
+             * lower neighbours.  Windows 2.03's EGA driver paints its greys
+             * as 50% dithers; a 4x nearest-neighbour upscale turns those into
+             * hard stripes on a modern panel, a real EGA monitor showed grey.
+             * Default OFF (text stays pixel-sharp). */
+            char v = cfg_upper((char)*q);
+            plat_gfx_smooth((v == 'O' || v == 'Y' || v == '1') ? 1 : 0);
         } else if (strcmp(key, "PERFLOG") == 0) {
             /* PERFLOG=ON  -- every ~2M guest instructions print
              *   [perf] steps=.. ms=.. ips=.. frames=..

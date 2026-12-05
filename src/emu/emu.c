@@ -899,9 +899,36 @@ static u8 g_pic_isr;        /* in-service register */
 static u8 g_pic_imr = 0xB8; /* interrupt mask register: IRQ0/1/2/6 open, as a PC BIOS leaves it */
 static u8 g_pic_ocw3;       /* last OCW3: bit 0 selects ISR instead of IRR */
 
+/* Video register traffic, counted so a display-driver personality problem can
+ * be told apart from an emulation problem: a driver that never reads the
+ * CRTC/sequencer/graphics-controller registers cannot be judging the card by
+ * what they contain.  Order: 3C0 3C1 3C4 3C5 3CE 3CF 3D4 3D5 3DA 3BA. */
+static unsigned long g_vreg_in[10], g_vreg_out[10];
+
+static int vreg_slot(u16 port)
+{
+    switch (port) {
+    case 0x3C0: return 0;
+    case 0x3C1: return 1;
+    case 0x3C4: return 2;
+    case 0x3C5: return 3;
+    case 0x3CE: return 4;
+    case 0x3CF: return 5;
+    case 0x3D4: return 6;
+    case 0x3D5: return 7;
+    case 0x3DA: return 8;
+    case 0x3BA: return 9;
+    default:    return -1;
+    }
+}
+
 u16 emu_in_port(Emu *e, u16 port)
 {
     g_io_ticks++;
+    {
+        int vs = vreg_slot(port);
+        if (vs >= 0) g_vreg_in[vs]++;
+    }
     switch (port) {
     case 0x20:      /* PIC: OCW3 read register selected by g_pic_ocw3 */
         return (u16)((g_pic_ocw3 & 0x01) ? g_pic_isr : g_pic_irr);
@@ -1029,6 +1056,10 @@ u16 emu_in_port(Emu *e, u16 port)
 
 void emu_out_port(Emu *e, u16 port, u16 val)
 {
+    {
+        int vs = vreg_slot(port);
+        if (vs >= 0) g_vreg_out[vs]++;
+    }
     switch (port) {
     case 0x20:      /* PIC: OCW1 (mask) / OCW3 (read select) / EOI */
         if (val & 0x10) {
@@ -6041,16 +6072,30 @@ static void install_ivt(Emu *e)
     emu_wb(e, 0x40, 0x65, 0x29);     /* mode control register shadow */
     emu_wb(e, 0x40, 0x66, 0x30);     /* CGA palette shadow */
     emu_ww(e, 0x40, 0x84, 24);       /* rows on screen - 1 */
-    emu_ww(e, 0x40, 0x85, 16);       /* character height (VGA 8x16 font) */
 #ifdef UEFIDOS_HOST
     {
         /* UEFIDOS_NOEGA=1 hides the EGA/VGA card from the guest, which is how a
-         * driver that has an EGA path can be made to take its CGA path. */
-        static int noega = -1;
-        if (noega < 0) noega = getenv("UEFIDOS_NOEGA") ? 1 : 0;
-        emu_ww(e, 0x40, 0x87, (u16)(noega ? 0x0000 : 0x0060));
+         * driver that has an EGA path can be made to take its CGA path.
+         * UEFIDOS_BDA85=<n> and UEFIDOS_BDA87=<hex> override the two BIOS data
+         * bytes a display driver reads to size its fonts and to decide whether
+         * the card is colour or monochrome -- Windows 2.03's dithered desktop
+         * is the symptom those bytes are suspected of causing. */
+        static int noega = -1, bda85 = -1, bda87 = -1;
+        if (noega < 0) {
+            const char *a = getenv("UEFIDOS_NOEGA");
+            const char *h = getenv("UEFIDOS_BDA85");
+            const char *k = getenv("UEFIDOS_BDA87");
+            noega = a ? 1 : 0;
+            bda85 = h ? atoi(h) : 16;
+            bda87 = k ? (int)strtol(k, 0, 16) : 0x60;
+        }
+        emu_wb(e, 0x40, 0x85, (u8)(bda85 & 0xFF));
+        emu_wb(e, 0x40, 0x86, 0);
+        emu_ww(e, 0x40, 0x87, (u16)(noega ? 0x0000 : (bda87 & 0xFF)));
     }
 #else
+    emu_wb(e, 0x40, 0x85, 16);       /* character height (VGA 8x16 font) */
+    emu_wb(e, 0x40, 0x86, 0);
     emu_ww(e, 0x40, 0x87, 0x0060);   /* video flags: EGA present, 256K, VGA */
 #endif
     emu_ww(e, 0x40, 0x1A, 0);        /* keyboard buffer head */
@@ -7455,6 +7500,21 @@ int emu_run(Emu *e)
                 fclose(f);
             }
         }
+        if (getenv("UEFIDOS_TRACE_VID"))
+            fprintf(stderr,
+                    "[vid] reg in  3C0=%lu 3C1=%lu 3C4=%lu 3C5=%lu 3CE=%lu 3CF=%lu "
+                    "3D4=%lu 3D5=%lu 3DA=%lu 3BA=%lu\n"
+                    "[vid] reg out 3C0=%lu 3C1=%lu 3C4=%lu 3C5=%lu 3CE=%lu 3CF=%lu "
+                    "3D4=%lu 3D5=%lu 3DA=%lu 3BA=%lu  crtc=%02X:%02X:%02X:%02X sr=%02X%02X%02X%02X%02X gc=%02X%02X%02X%02X%02X\n",
+                    g_vreg_in[0], g_vreg_in[1], g_vreg_in[2], g_vreg_in[3],
+                    g_vreg_in[4], g_vreg_in[5], g_vreg_in[6], g_vreg_in[7],
+                    g_vreg_in[8], g_vreg_in[9],
+                    g_vreg_out[0], g_vreg_out[1], g_vreg_out[2], g_vreg_out[3],
+                    g_vreg_out[4], g_vreg_out[5], g_vreg_out[6], g_vreg_out[7],
+                    g_vreg_out[8], g_vreg_out[9],
+                    g_crtc_reg[0x11], g_crtc_reg[0x12], g_crtc_reg[0x13], g_crtc_reg[0x14],
+                    g_ega_sr[0], g_ega_sr[1], g_ega_sr[2], g_ega_sr[3], g_ega_sr[4],
+                    g_ega_gc[0], g_ega_gc[1], g_ega_gc[2], g_ega_gc[3], g_ega_gc[4]);
         if (trace_mouse_env())
             fprintf(stderr,
                     "[mouse] card i/o: in=%lu/%lu/%lu/%lu out=%lu/%lu/%lu/%lu irq5 delivered=%lu"

@@ -62,13 +62,13 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.15.6 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.16.0 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
     'ECHO   WIN101   Windows 1.01  (desktop + pointer)',
     'ECHO   WIN104   Windows 1.04  (desktop + pointer, needs SETVER 3.30)',
-    'ECHO   WIN203   Windows 2.03  (286 -- still stops in its loader)',
+    'ECHO   WIN203   Windows 2.03  (286, EGA 640x350 -- run SMOOTH ON for grey)',
     'ECHO   MOUSE    what the firmware says about the mouse (10 s probe)',
     'ECHO   CLOCK    which clock this machine gave us (run it if time misbehaves)',
     'ECHO   MEM8     walk the 8 GB extended-memory pool (writes and verifies)',
@@ -79,6 +79,7 @@ WriteLf "$stage\AUTOEXEC.BAT" @(
     'PATH \TOOLS',
     'SETVER WIN.COM 3.30',
     'SETVER WIN100.BIN 3.30',
+    'SETVER WIN200.BIN 3.30',
     'SETVER MSDOS.EXE 3.30'
 )
 
@@ -98,6 +99,9 @@ WriteLf "$stage\WIN104.BAT" @(
 
 WriteLf "$stage\WIN203.BAT" @(
     'ECHO Starting Windows 2.03 (286) ...',
+    'SETVER WIN.COM 3.30',
+    'SETVER WIN200.BIN 3.30',
+    'SETVER MSDOS.EXE 3.30',
     'CD \W203',
     'WIN'
 )
@@ -134,7 +138,7 @@ $readme = @(
     '  W101\   Windows 1.01   -- desktop and pointer work',
     '  W104\   Windows 1.04   -- desktop and pointer work (the SETVER 3.30',
     '                           lines are already in AUTOEXEC.BAT)',
-    '  W203\   Windows 2.03   -- 286 build; its loader still faults, see below',
+    '  W203\   Windows 2.03   -- 286 build, EGA 640x350 desktop; see below',
     '  TOOLS\  AUTOBANC.COM   autobanch, the performance test',
     '  TOOLS\  ARENA.COM     walks the DOS memory chain (INT 21h AH=52h)',
     '          MOUSETST.COM   INT 33h mouse test',
@@ -315,11 +319,19 @@ $readme = @(
     'line by line; AUTOBANC total summed rate is a rough single figure.',
     '',
     'ABOUT WINDOWS 2.03',
-    '  The 2.03 media is the installer set: WIN.COM and SYSTEM.INI are created',
-    '  by SETUP, so this directory was assembled by hand (CGA machine profile).',
-    '  WIN.COM starts and loads WIN200.BIN, but its real-mode init copies data',
-    '  to segment 0 and destroys the interrupt vector table.  Expect a stop;',
-    '  W101 and W104 are the working ones.',
+    '  The 2.03 media is the installer set, so this directory was assembled by',
+    '  hand.  Since UEFI-DOS 1.14.3 the kernel boots: WIN203 starts WIN.COM,',
+    '  loads WIN200.BIN, sets EGA 640x350 (mode 10h) and shows the MS-DOS',
+    '  Executive desktop.  Mouse and keyboard work.',
+    '',
+    '  WHY THE DESKTOP LOOKS STRIPED',
+    '  2.03 display driver (inside WIN200.OVL) paints its grey areas as 50%',
+    '  dither patterns -- that is what early Windows did, and a 640x350 CRT',
+    '  averaged them into grey.  At 4x upscale they read as stripes.  Type',
+    '    SMOOTH ON',
+    '  to average each upscaled pixel with its right/lower neighbour (dithers',
+    '  become flat grey), and SMOOTH OFF to go back.  SMOOTH=ON in CONFIG.SYS',
+    '  makes it the default.  Windows 1.01 and 1.04 are unaffected.',
     '',
     'UEFI-DOS is MIT licensed. This stick is disposable: rewriting it is fine.'
 )

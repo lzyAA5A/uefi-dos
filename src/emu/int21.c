@@ -2349,6 +2349,23 @@ void int10_handler(Emu *e)
          * two colours (every fill a dither) instead of sixteen. */
         e->ax = (u16)((e->ax & 0xFF00) | 0x12);
         if ((e->bx & 0xFF) == 0x10) {
+#ifdef UEFIDOS_HOST
+            {
+                /* UEFIDOS_EGA12=<bxbx>,<cxcx>: override the EGA configuration
+                 * answer.  Windows 2.03 picks its display personality from it,
+                 * and the shipped answer left the driver painting greys. */
+                static int ov = -1, bxv = 0, cxv = 0;
+                if (ov < 0) {
+                    const char *s = getenv("UEFIDOS_EGA12");
+                    ov = 0;
+                    if (s && *s) {
+                        unsigned a = 0, b = 0;
+                        if (sscanf(s, "%x,%x", &a, &b) == 2) { bxv = (int)a; cxv = (int)b; ov = 1; }
+                    }
+                }
+                if (ov) { e->bx = (u16)bxv; e->cx = (u16)cxv; break; }
+            }
+#endif
             e->bx = 0x0003;             /* BH=0 colour, BL=3 -> 256 KB */
             e->cx = 0x0009;             /* feature bits of a real EGA/VGA */
         } else if ((e->bx & 0xFF) == 0x20) {
