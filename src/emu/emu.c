@@ -5900,12 +5900,20 @@ int g_exec_image_high = 0;   /* see load_exe_at(): place EXE images high */
  * from CONFIG.SYS MOUSESPEED=<n>. */
 int g_mouse_speed = 0;
 
+/* Conventional-memory ceiling seen by DOS programs (segment A000h = 640 KB).
+ * Everything a program allocates lives below it, like on a real PC. */
+#define DOS_MEM_TOP 0x9FC0u
+
+static void arena_setup_alloc(Emu *e, u16 psp_seg, u32 alloc_paras);
+
 static int load_exe_at(Emu *e, u16 psp_seg, const u8 *img, u32 size, const char *args,
                        const u8 *tail128)
 {
     if (size < 0x1C) return 1;
     u16 e_crlc = rd16p(img + 0x06);
     u16 e_cparhdr = rd16p(img + 0x08);
+    u16 e_minalloc = rd16p(img + 0x0A);
+    u16 e_maxalloc = rd16p(img + 0x0C);
     u16 e_ss = rd16p(img + 0x0E);
     u16 e_sp = rd16p(img + 0x10);
     u16 e_ip = rd16p(img + 0x14);
@@ -5941,11 +5949,25 @@ static int load_exe_at(Emu *e, u16 psp_seg, const u8 *img, u32 size, const char 
         }
     }
 #ifdef UEFIDOS_HOST
-    if (g_exec_image_high)
-        fprintf(stderr, "[exe] psp=%04X load=%04X paras=%04X cs=%04X ss=%04X env=%04X\n",
+    if (g_exec_image_high || getenv("UEFIDOS_TRACE_EXEC"))
+        fprintf(stderr, "[exe] psp=%04X load=%04X paras=%04X cs=%04X ss=%04X env=%04X min=%04X max=%04X psp2=%04X\n",
                 (unsigned)psp_seg, (unsigned)load_seg, (unsigned)modparas,
                 (unsigned)(load_seg + e_cs), (unsigned)(load_seg + e_ss),
-                (unsigned)emu_rw(e, psp_seg, 0x2C));
+                (unsigned)emu_rw(e, psp_seg, 0x2C),
+                (unsigned)e_minalloc, (unsigned)e_maxalloc,
+                (unsigned)emu_rw(e, psp_seg, 0x02));
+    if (getenv("UEFIDOS_TRACE_EXEC")) {
+        unsigned seg = g_dos.mem_base;
+        int n = 0;
+        while (seg && n < 8) {
+            fprintf(stderr, "[exe] mcb %04X tag=%c owner=%04X size=%04X\n", seg,
+                    emu_rb(e, (u16)seg, 0), (unsigned)emu_rw(e, (u16)seg, 1),
+                    (unsigned)emu_rw(e, (u16)seg, 3));
+            if (emu_rb(e, (u16)seg, 0) == 'Z') break;
+            seg = (unsigned)(seg + 1 + emu_rw(e, (u16)seg, 3));
+            n++;
+        }
+    }
 #endif
     e->ss = (u16)(load_seg + e_ss);
     e->sp = e_sp;
@@ -5958,7 +5980,18 @@ static int load_exe_at(Emu *e, u16 psp_seg, const u8 *img, u32 size, const char 
     g_dos.psp_seg = psp_seg;        /* DOS keeps its own copy for the SDA */
     g_dos.dta_seg = psp_seg;        /* DOS default DTA is PSP:0080h */
     g_dos.dta_off = 0x80;
-    arena_setup(e, psp_seg, modsize);
+    /* DOS's own rule (see arena_setup_alloc): image + maxalloc, at least
+       image + minalloc.  maxalloc == 0FFFFh means "as much as there is". */
+    {
+        u32 avail = (u32)DOS_MEM_TOP - (u32)psp_seg;
+        u32 need_min = 0x10u + modparas + (u32)e_minalloc;
+        u32 want = (e_maxalloc == 0xFFFFu || g_exec_image_high)
+                       ? avail
+                       : 0x10u + modparas + (u32)e_maxalloc;
+        if (want > avail) want = avail;
+        if (want < need_min) return 1;               /* not enough memory */
+        arena_setup_alloc(e, psp_seg, want);
+    }
     return 0;
 }
 
@@ -5967,38 +6000,55 @@ static int is_mz(const u8 *img, u32 size)
     return size >= 2 && img[0] == 'M' && img[1] == 'Z';
 }
 
-/* Conventional-memory ceiling seen by DOS programs (segment A000h = 640 KB).
- * Everything a program allocates lives below it, like on a real PC. */
-#define DOS_MEM_TOP 0x9FC0u
-
-/* DOS hands a freshly loaded program ONE block covering everything from its
- * PSP to the top of conventional memory; the program shrinks it with INT 21h
- * AH=4Ah and then allocates from the tail with AH=48h.  Modelling it that way
- * (instead of "free memory starts after the image") matters for packed
- * executables: an EXEPACK stub unpacks itself upward into memory it expects
- * the loader to have allocated, so the block has to be as large as possible.
+/* How much of conventional memory a freshly loaded program owns.
  *
- * The MCB for the program's own block sits one paragraph below the PSP, which
- * is where DOS puts it, and the PSP segment is therefore also the segment a
- * program passes to AH=4Ah in ES. */
-static void arena_setup(Emu *e, u16 psp_seg, u32 image_bytes)
+ * alloc_paras == 0 keeps the behaviour a .COM file needs: one block reaching
+ * the ceiling, because a .COM has no header in which to declare a size and
+ * every one of them expects all of memory.
+ *
+ * An .EXE states its appetite in the MZ header: minalloc (offset 0Ah) and
+ * maxalloc (0Ch).  DOS gives min(available, image + maxalloc) and never less
+ * than image + minalloc -- so maxalloc == 0 means "my image and nothing else".
+ * That matters because a program reads its own block end from PSP:0002 and
+ * plans around it: Windows 2.03's kernel takes PSP:0002 as the end of its
+ * image, parks its data segment just below it, and then believes only the gap
+ * above that is free -- it found 30 paragraphs where its module loader needed
+ * 63, which is how a 226 KB WIN200.BIN ended up wiping the interrupt vector
+ * table.  Handing every EXE the whole machine makes every such program believe
+ * it is 640 KB big.
+ *
+ * The leftovers become a free block, so AH=48h/AH=4Ah see the rest of memory
+ * exactly as they would on DOS. */
+static void arena_setup_alloc(Emu *e, u16 psp_seg, u32 alloc_paras)
 {
-    (void)image_bytes;                       /* the block is full conventional RAM */
     u16 top = (u16)DOS_MEM_TOP;
     if (psp_seg < 2 || (u32)psp_seg + 2u >= (u32)top) {
         g_dos.mem_base = 0;
         g_dos.mem_top = top;
         return;
     }
+    if (alloc_paras == 0 || (u32)psp_seg + alloc_paras >= (u32)top)
+        alloc_paras = (u32)top - (u32)psp_seg;      /* owns the rest */
     u16 mcb = (u16)(psp_seg - 1);
+    u32 end = (u32)psp_seg + alloc_paras;
     g_dos.mem_base = mcb;
     g_dos.mem_top = top;
-    /* PSP+2 has to agree with the arena ceiling: real DOS reports 9FC0h there
-       (it keeps the last 64 paragraphs), and programs size buffers from it. */
-    emu_ww(e, psp_seg, 0x02, top);
-    emu_wb(e, mcb, 0, 'Z');                  /* single block, last in chain */
-    emu_ww(e, mcb, 1, psp_seg);              /* owned by this program */
-    emu_ww(e, mcb, 3, (u16)((u32)top - (u32)psp_seg - 1u));
+    /* PSP+2 is the segment just past this program's block.  With
+       maxalloc = 0FFFFh that is the ceiling, 9FC0h, which is what a .COM sees. */
+    emu_ww(e, psp_seg, 0x02, (u16)end);
+    if (end < (u32)top) {
+        emu_wb(e, mcb, 0, 'M');              /* another block follows */
+        emu_ww(e, mcb, 1, psp_seg);          /* owned by this program */
+        emu_ww(e, mcb, 3, (u16)(end - (u32)psp_seg - 1u));
+        emu_wb(e, (u16)end, 0, 'Z');         /* the free tail, last in chain */
+        emu_ww(e, (u16)end, 1, 0);
+        emu_ww(e, (u16)end, 3, (u16)((u32)top - end - 1u));
+        for (int i = 0; i < 8; i++) emu_wb(e, (u16)end, (u16)(8 + i), 0);
+    } else {
+        emu_wb(e, mcb, 0, 'Z');              /* single block, last in chain */
+        emu_ww(e, mcb, 1, psp_seg);
+        emu_ww(e, mcb, 3, (u16)((u32)top - (u32)psp_seg - 1u));
+    }
     /* +8 is the owner's name, eight bytes, space padded.  Real DOS fills it
        and programs have always printed it (ARENA, MEM /DEBUG style tools), so
        leaving zeros there makes our arena look unlike the one they expect. */
@@ -6016,6 +6066,13 @@ static void arena_setup(Emu *e, u16 psp_seg, u32 image_bytes)
             n++;
         }
     }
+}
+
+/* A .COM program declares nothing, so it gets everything (see above). */
+static void arena_setup(Emu *e, u16 psp_seg, u32 image_bytes)
+{
+    (void)image_bytes;
+    arena_setup_alloc(e, psp_seg, 0);
 }
 
 static int load_program_at_ex(Emu *e, u16 psp_seg, const u8 *img, u32 size, const char *args,

@@ -504,6 +504,18 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.14.3) -- Windows 2.03 stops crashing.** Two memory-block rules were
+missing: `minalloc`/`maxalloc` from the MZ header were ignored (every EXE was
+handed all of conventional memory, so `PSP:0002` said "I am 640 KB big"), and
+EXE images were loaded at the bottom of their block instead of flush against its
+top, which is the geometry a reference MS-DOS 5 run shows and which `EXECHIGH=ON`
+already implemented.  With both fixed, Windows 2.03 gets past the allocator that
+had been returning 0 (its module loader then wiped the interrupt vector table),
+draws its splash screen, and settles into the Windows idle loop.  The leftover:
+the desktop is not painted yet and the splash text is sheared, which points at
+our CGA two-bank 640x200 layout rather than at Windows.  1.01 and 1.04 still
+reach their desktops; `--itest` 96 passed.
+
 **Newest (1.14.2) -- a mouse the firmware enumerates and never feeds.** In a
 virtual machine the pointer did not move at all while the keyboard was fine,
 and the probe in that VM showed the whole story: both `SimplePointer` and

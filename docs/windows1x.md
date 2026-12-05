@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.14.2).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.14.3).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -6626,4 +6626,68 @@ it costs one TPL round-trip per poll (polls are paced to ~500/s).
   "range useless but buttons real" from "silence".
 * **Not verified: that a VM pointer now moves.** The virtual machine has to be
   the judge, with the probe's four lines as the evidence.
+
+## Round 62 -- Windows 2.03 stops crashing: the image goes to the top of its block (1.14.3)
+
+Round 55-59 left 2.03 dying at one instruction: the module loader `0E68:86E7`
+got AX=0 from the allocator `0E68:50CB` because its free hole was 27 paragraphs
+(named HEAP HOLE) while the request was 63, and `mov es,ax` with AX=0 then made
+`rep movsb` copy 64 bytes of the NE header onto the interrupt vector table.  The
+`UEFIDOS_FORCE=E1C3:5A46` experiment proved the diagnosis (force the hole bigger
+and the trap disappears) but a forced hole is not a fix.
+
+### What was wrong
+
+Two things, both about the memory block DOS hands a program:
+
+1. **`minalloc`/`maxalloc` were ignored.** DOS gives an .EXE
+   `min(available, image + maxalloc)`, and never less than `image + minalloc`;
+   `maxalloc == 0` therefore means "my image and nothing else".  `WIN200.BIN`
+   really does declare `minalloc = 0, maxalloc = 0` (verified from the file:
+   `4D 5A 00 01 BA 01 00 00 20 00 | 00 00 | 00 00 | ...`), while `arena_setup()`
+   handed *every* program all of conventional memory and wrote `PSP:0002 =
+   9FC0h`.  A program reads its own block end from `PSP:0002` and plans around
+   it, so every EXE believed it was 640 KB big.  Now `arena_setup_alloc()`
+   honours the header and appends the leftovers as a free MCB, so `AH=48h` /
+   `AH=4Ah` see the rest of memory as they would on DOS.
+2. **The image was loaded at the bottom of the block, not flush against its
+   top.** This is the one that decided the boot.  The reference MS-DOS 5.00 run
+   quoted in Round 42 has the Windows kernel image at `top - size` with the PSP
+   at the bottom, and `EXECHIGH=ON` already implemented that -- but the harness
+   runs of 2.03 never set it, so every earlier round was testing a geometry
+   Windows never sees on a real machine.
+
+### Result
+
+With `EXECHIGH` (`UEFIDOS_EXEC_HIGH_IMAGE=1` on the host, `EXECHIGH=ON` in
+`CONFIG.SYS` on the stick -- which the stick has had since 1.5.x):
+
+```
+[exe] psp=0E0A load=68B0 paras=3710 cs=68B0 ss=68BB min=0000 max=0000
+```
+
+instead of `load=0E1A`.  The allocator finds its 63 paragraphs, the module loads,
+and **the segment trap is gone**: 2.03 draws its splash screen
+(`build/w203_mid.png`: "Microsoft Windows Version 2.03") and then settles into
+the Windows idle loop (`INT 21h AH=4F` / `AH=1A` from `8DA1:0728`/`0724`), which
+is exactly the signature Windows 1.x shows when it is sitting on its desktop
+waiting for input.  400 million steps without a fault.
+
+### What is still wrong
+
+* The desktop is not painted: after the splash the screen goes blank while the
+  kernel idles.  The splash text itself is sheared -- every glyph row shifted a
+  pixel -- which points at our CGA 640x200 graphics emulation (the two-bank,
+  80-byte-row layout), not at Windows: the logo bitblt beside it is intact.
+  Next: dump the CGA plane layout the driver writes and compare with the
+  interleaved bank model.
+* `MSDOS.EXE` (the shell 2.03 launches) was the 1-byte placeholder stub in the
+  assembled tree until Round 55; the tree we boot now has the real 46224-byte
+  file, so the shell it launches is the right one.
+
+### Regression check
+
+Windows 1.01 and Windows 1.04 both still reach their MS-DOS Executive desktops
+(idle loop `AH=4F`/`AH=1A`) after the allocation change, with frames captured.
+`--itest`: 96 passed / 0 failed.  Host and EFI builds: 0 warnings.
 
