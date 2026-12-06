@@ -62,7 +62,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.16.0 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.16.1 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
@@ -102,6 +102,9 @@ WriteLf "$stage\WIN203.BAT" @(
     'SETVER WIN.COM 3.30',
     'SETVER WIN200.BIN 3.30',
     'SETVER MSDOS.EXE 3.30',
+    'REM 2.03 paints its greys as 50% dithers; average them so the desktop reads',
+    'REM as grey instead of stripes.  WIN101/WIN104 stay pixel-sharp.',
+    'SMOOTH ON',
     'CD \W203',
     'WIN'
 )
@@ -332,6 +335,7 @@ $readme = @(
     '  to average each upscaled pixel with its right/lower neighbour (dithers',
     '  become flat grey), and SMOOTH OFF to go back.  SMOOTH=ON in CONFIG.SYS',
     '  makes it the default.  Windows 1.01 and 1.04 are unaffected.',
+    '  WIN203.BAT already does this for you; start 2.03 with WIN203.',
     '',
     'UEFI-DOS is MIT licensed. This stick is disposable: rewriting it is fine.'
 )
