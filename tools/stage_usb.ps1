@@ -14,6 +14,10 @@ $stage = 'build\usb'
 $w101  = 'F:\1231\_tmp\win\w101mouse\WINDOWS'
 $w104  = 'F:\1231\_tmp\win104\tree\WINDOWS'
 $w203  = 'F:\1231\_tmp\w203loo\WINDOWS'
+# Windows/286 2.10: the tree SETUP built (C:\WINDOWS of the installed image)
+# plus the drivers/fonts SETUP copies at the very end, which our scripted run
+# never reached -- see docs/windows1x.md Round 71.
+$w210  = 'F:\1231\_tmp\w210run\WINDOWS'
 # 2.03 exits right after its splash often enough when SYSTEM.INI names
 # fonthi.fon that the tree staged here is the one that names the low-res
 # fonts; point $w203 at any other installed tree to experiment.
@@ -26,7 +30,7 @@ New-Item -ItemType Directory -Path "$stage\EFI\BOOT", "$stage\TOOLS" -Force | Ou
 Copy-Item build\BOOTX64.EFI, build\BOOTIA32.EFI "$stage\EFI\BOOT\" -Force
 
 # --- the Windows trees, each in its own directory ---------------------------
-foreach ($pair in @(@('W101', $w101), @('W104', $w104), @('W203', $w203))) {
+foreach ($pair in @(@('W101', $w101), @('W104', $w104), @('W203', $w203), @('W210', $w210))) {
     $dst = Join-Path $stage $pair[0]
     if (-not (Test-Path $pair[1])) { "MISSING tree: $($pair[1])"; continue }
     New-Item -ItemType Directory -Path $dst -Force | Out-Null
@@ -62,13 +66,14 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.16.1 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.16.2 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
     'ECHO   WIN101   Windows 1.01  (desktop + pointer)',
     'ECHO   WIN104   Windows 1.04  (desktop + pointer, needs SETVER 3.30)',
-    'ECHO   WIN203   Windows 2.03  (286, EGA 640x350 -- run SMOOTH ON for grey)',
+    'ECHO   WIN203   Windows 2.03  (286, EGA 640x350 -- SMOOTH ON for grey)',
+    'ECHO   WIN210   Windows 2.10  (286, EGA 640x350, legible text)',
     'ECHO   MOUSE    what the firmware says about the mouse (10 s probe)',
     'ECHO   CLOCK    which clock this machine gave us (run it if time misbehaves)',
     'ECHO   MEM8     walk the 8 GB extended-memory pool (writes and verifies)',
@@ -94,6 +99,16 @@ WriteLf "$stage\WIN101.BAT" @(
 WriteLf "$stage\WIN104.BAT" @(
     'ECHO Starting Windows 1.04 ...',
     'CD \W104',
+    'WIN'
+)
+
+WriteLf "$stage\WIN210.BAT" @(
+    'ECHO Starting Windows 2.10 (286) ...',
+    'REM  2.10 checks for DOS 3.0 or higher and is happy with ours, so no',
+    'REM  SETVER lines are needed here (unlike 1.01/1.04/2.03).',
+    'REM  It paints its greys as 1-pixel dithers; average them into flat grey.',
+    'SMOOTH ON',
+    'CD \W210',
     'WIN'
 )
 
@@ -142,13 +157,14 @@ $readme = @(
     '  W104\   Windows 1.04   -- desktop and pointer work (the SETVER 3.30',
     '                           lines are already in AUTOEXEC.BAT)',
     '  W203\   Windows 2.03   -- 286 build, EGA 640x350 desktop; see below',
+    '  W210\   Windows 2.10   -- 286 build, EGA 640x350, text is legible; see below',
     '  TOOLS\  AUTOBANC.COM   autobanch, the performance test',
     '  TOOLS\  ARENA.COM     walks the DOS memory chain (INT 21h AH=52h)',
     '          MOUSETST.COM   INT 33h mouse test',
     '          CGATEST.COM    CGA 320x200x4 colour test',
     '          VRAM.COM       video RAM / mode dump',
     '          VESATEST.COM   VESA BIOS extension report',
-    '          BENCH.BAT / WIN101.BAT / WIN104.BAT / WIN203.BAT',
+    '          BENCH.BAT / WIN101.BAT / WIN104.BAT / WIN203.BAT / WIN210.BAT',
     '',
     'IF YOU SEE "Secure Boot Violation / Invalid signature detected"',
     '---------------------------------------------------------------',

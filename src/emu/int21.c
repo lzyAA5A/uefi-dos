@@ -1303,11 +1303,29 @@ void int21_handler(Emu *e)
             e->dx = is_con ? 0x80D3 : 0x0000;
             set_ok(e);
         } else if (sub == 8) {
-            /* AL=08h: is the handle a character device?  Windows 1.04 asks this
-             * for every standard handle while it builds its device table; the
-             * old "always block device" answer made it treat CON as a file, and
-             * its console/window setup then produced a zero-width window (the
-             * display code divided by zero: [05A6] = chars-per-row = 0). */
+            /* AL=08h: "is this drive removable?" -- BL is the drive number
+             * (0 = default, 1 = A:), AX answers 1 = fixed disk, 0 = removable.
+             * Windows/286 SETUP scans C:..Z: with this call and refuses to
+             * install when none of them reports a fixed disk ("Setup could not
+             * find a hard disk drive on your system").  We used to read BX as a
+             * *handle* instead, so every drive letter looked removable and the
+             * 2.10 installer bailed out before copying a single file.
+             *
+             * The handle reading stays as the fallback for BX values that are
+             * not mounted drive letters: Windows 1.04 asks this with BX = 0..4
+             * while it builds its device table and needs "character device" for
+             * the console handles (an "always block device" answer there once
+             * gave it a zero-width window: chars-per-row divided by zero). */
+            {
+                int drv = e->bx & 0xFF;
+                if (drv == 0) drv = dos_current_drive() + 1;
+                if (drv >= 1 && drv <= DOS_MAX_DRIVES && g_dos.drives[drv - 1].mounted) {
+                    e->ax = (u16)(drv >= 3 ? 1 : 0);   /* C: and up are fixed */
+                    e->dx = 0;
+                    set_ok(e);
+                    return;
+                }
+            }
             int h = e->bx;
             int is_con = (h >= 0 && h < DOS_HANDLE_MAX && g_dos.handles[h].used &&
                           g_dos.handles[h].console);

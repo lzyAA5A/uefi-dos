@@ -7198,7 +7198,14 @@ int emu_run(Emu *e)
             e->mouse_cb_active = 0;
         steps++;
         total++;
-        if (!(e->cr0 & CR0_PE) && (e->cs < 0x10 || (e->cs >= 0xA000 && e->cs != 0xF000))) {
+        /* The high memory area is legitimate executable memory: Windows/286
+         * asks XMS for the HMA, copies its kernel there and calls it at
+         * FFFE:xxxx (linear 10BF3B), which is exactly what a real 286 does
+         * with A20 open.  The runaway-execution trap stays for every other
+         * segment that is not RAM. */
+        int hma_code = (e->cs >= 0xFFF0u) && e->a20_on && emu_xms_hma_claimed();
+        if (!(e->cr0 & CR0_PE) && !hma_code &&
+            (e->cs < 0x10 || (e->cs >= 0xA000 && e->cs != 0xF000))) {
             cs_trap(e, total);
             e->halted = 1;
             e->exit_code = 0xFE;

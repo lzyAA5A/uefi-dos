@@ -76,7 +76,9 @@ static unsigned long long g_kb_polls = 0;
 static unsigned long long g_kb_next_poll = 0;
 static unsigned long long g_kb_max_polls = 100000;
 static int  g_kb_inited = 0;
-static int  g_kb_guard = 27;    /* key returned once the script runs out */
+static int  g_kb_guard[8] = { 27 }; /* keys cycled once the script runs out */
+static int  g_kb_guard_n = 1;
+static int  g_kb_guard_i = 0;
 
 static int key_token(const char *t)
 {
@@ -153,11 +155,30 @@ static void kb_script_init(void)
      * Menu-driven installers treat ESC as "abort", so tests that only want to
      * walk the default path set it to ENTER. */
     {
+        /* UEFIDOS_KBD_GUARD may be a comma-separated list; the entries are
+         * cycled, one key per 250 ms, once the script is exhausted.  Windows
+         * 2.x SETUP ends on a screen answered with "C" while every earlier
+         * screen wants ENTER, so the test needs both without knowing when. */
         const char *g = getenv("UEFIDOS_KBD_GUARD");
-        g_kb_guard = 27;
+        g_kb_guard[0] = 27;
+        g_kb_guard_n = 1;
+        g_kb_guard_i = 0;
         if (g && *g) {
-            int k = key_token(g);
-            if (k >= 0) g_kb_guard = k;
+            char buf[128];
+            char *p;
+            strncpy(buf, g, sizeof buf - 1);
+            buf[sizeof buf - 1] = 0;
+            g_kb_guard_n = 0;
+            p = buf;
+            while (p && *p && g_kb_guard_n < 8) {
+                char *comma = strchr(p, ',');
+                int k;
+                if (comma) *comma = 0;
+                k = key_token(p);
+                if (k >= 0) g_kb_guard[g_kb_guard_n++] = k;
+                p = comma ? comma + 1 : 0;
+            }
+            if (g_kb_guard_n == 0) { g_kb_guard[0] = 27; g_kb_guard_n = 1; }
         }
     }
     g_kb_next_poll = 5000;      /* let the program draw its first frame */
@@ -324,7 +345,12 @@ int plat_kbd_poll(void)
         g_kb_next_ms = GetTickCount64() + 250;
         return k;
     }
-    if (g_kb_idx >= g_kb_n && g_kb_polls > g_kb_max_polls) return g_kb_guard;
+    if (g_kb_idx >= g_kb_n && g_kb_polls > g_kb_max_polls && kb_wall_ready()) {
+        int k = g_kb_guard[g_kb_guard_i % g_kb_guard_n];
+        g_kb_guard_i++;
+        g_kb_next_ms = GetTickCount64() + 250;
+        return k;
+    }
     if (_kbhit()) {
         int c = _getch();
         if (c == 0 || c == 0xE0) {

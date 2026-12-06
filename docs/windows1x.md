@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.16.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.16.2).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7371,3 +7371,141 @@ Also fixed on the stick: `AUTOEXEC.BAT` now carries `SETVER WIN200.BIN 3.30`
 next to the `WIN.COM` and `MSDOS.EXE` lines, and `README.TXT` no longer claims
 2.03 "still faults in its loader" -- it reaches its desktop, and the README
 explains the dither and the `SMOOTH` switch.
+
+## Round 71 -- Windows/286 2.10 boots: a drive that was never fixed, and code in the HMA (1.16.2)
+
+Windows 2.10 (286, 1988-07-01, four 1.2 MB disks) is the next thing the user
+asked for: it ships `FONTSQ.FON`, `8514.DRV` and a newer kernel than 2.03.
+Getting it to run took two DOS-level bugs, and both are the kind that only a
+real installer trip over.
+
+**The media.** `F:\1231\_tmp\win\Microsoft Windows 2.10 286 (1988-07-01)
+(5.25-1.2mb)` holds `disk01..disk04.img` (1 228 800 B each, FAT12).
+`build/f12get.py` extracts them into `F:\1231\_tmp\w210\DISK1..4`
+(70 / 54 / 41 / 29 files).  `build/mk210src.py` then merges the four disks into
+`C:\SETUP` (194 files, 4 423 764 B -- the later disk wins on a name clash) and
+patches `SETUP.INF`'s empty `[harddisk]` section to `(1..9 = "c:\setup\")`,
+which is what makes SETUP read its four "diskettes" off the hard disk instead
+of `A:`; `tools/make_tree_image.py` turns that into `build/w210.img`.  SETUP
+refuses to install into the directory it runs from, so the target stays
+`C:\WINDOWS` (`[data]` = `("WIN.COM") ("") ("C:\WINDOWS")`).
+
+**Bug 1 -- `INT 21h AH=44h AL=08h` answered as if BX were a handle.**  SETUP
+walks every drive letter from `C:` to `Z:` with `AX=4408h` and only installs
+when one of them reports a fixed disk.  The trace (`UEFIDOS_TRACE_INTS=1
+UEFIDOS_TRACE_ALL=1`) shows the calls as `BX=3E03, 3E04, ... 3E1A`, i.e.
+`BL` = 3..26 = `C:`..`Z:`, and the old handler read the whole `BX` as a
+*handle*, found nothing, answered `AX=0` ("removable") for every drive and
+SETUP quit with
+
+```
+ERROR : Setup could not find a hard disk drive on your system.
+        Windows can only be installed on a system with hard disk.
+```
+
+and exit code 8.  The handler now follows the spec: `BL` is the drive number
+(0 = default), `AX=1` for a mounted fixed disk (`C:` and up), `AX=0` for a
+mounted floppy.  Drive letters that are **not** mounted fall back to the old
+handle interpretation, because Windows 1.04 asks this with `BX = 0..4` while it
+builds its device table and needs its "character device" answer -- the comment
+in `src/emu/int21.c` records the zero-width-window bug that an earlier
+"always block device" answer caused.
+
+**Bug 2 -- the runaway-execution trap rejected the high memory area.**
+With the IOCTL fixed, SETUP walked a complete install (destination screen,
+machine confirmation, the file copy, the printer screen) and the resulting
+`C:\WINDOWS` had `WIN.COM` 5 489 B, `WIN200.BIN` 230 608 B, `WIN200.OVL`
+257 824 B and every applet.  Running it then died at
+
+```
+[halt] segment trap at FFFE:7F06 ss:sp=18D5:095E ax=0006 exit=00FE
+```
+
+The instruction ring (`UEFIDOS_RINGLOG=1`) shows why:
+
+```
+9385:07E6  B8 5B BF      mov  ax,0BF5Bh
+9385:07E9  BA FE FF      mov  dx,0FFFEh
+9385:07EC  52 50         push dx / push ax        ; FFFE:BF5B
+9385:07EE  8B 46 04      mov  ax,[bp+4]
+9385:07F1  99            cwd
+9385:07F2  52 50         push dx / push ax
+9385:07F4  9A 32 AF FE ..  call far FFFE:AF32
+```
+
+`FFFE:BF5B` is linear `10BF3B` -- inside the high memory area, which
+Windows/286 had just taken from our XMS driver (`INT 2Fh AX=4300h/4310h`,
+then `INT E1h AH=01h` "request HMA").  `noram_lin()` in `src/emu/emu.c`
+already allowed reads and writes at `100000h..10FFFFh` once the HMA is claimed
+and A20 is open, but the trap that stops runaway execution
+(`if (!(e->cr0 & CR0_PE) && (e->cs < 0x10 || (e->cs >= 0xA000 && e->cs != 0xF000)))`)
+killed the machine the moment `CS` became `FFFE`.  It now exempts
+`CS >= FFF0` when `a20_on` and the HMA is claimed -- exactly the condition a
+real 286 is in when it runs code up there.  Both changes are in
+`src/emu/emu.c` / `src/emu/int21.c`.
+
+**Result.** 2.10 reaches its MS-DOS Executive:
+
+```
+gfx: mode set 640x200x8      (its splash, CGA)
+gfx: mode set 640x350x8      (the desktop, EGA)
+[halt] instruction limit reached at 0DFF:25D2 ss:sp=1783:1A2C
+[halt]   i21 AH=4F at 8FF3:0728
+[halt]   i21 AH=1A at 8FF3:0724
+```
+
+`AH=4Fh`/`AH=1Ah` in that ring is the same FindNext + SetDTA idle loop that
+1.01, 1.04 and 2.03 sit in.  `build/v210_00005.png` (from
+`UEFIDOS_GFX_DUMP`) shows the menu bar and the whole file list --
+`CALC.EXE, CALENDAR.EXE, CARDFILE.EXE, CLIPBRD.EXE, CLOCK.EXE, CONTROL.EXE,
+CVTPAINT.EXE, DISPLAY.DRV, DOTHIS.TXT, FONTHI.FON, HIMEM.SYS, KEYBOARD.DRV,
+MEMSET.EXE, MOUSE.DRV, NOTEPAD.EXE, PAINT.EXE, PIFEDIT.EXE, PRACTICE.WRI,
+README.TXT, REVERSI.EXE, SOUND.DRV, SYSTEM.DRV, SYSTEM.INI, TERMINAL.EXE,
+WIN.COM, WIN.INI, WIN200.BIN, WIN200.OVL, WRITE.EXE` -- **legible at 640x350**,
+which 2.03's own driver never managed.
+
+**The install, finished by hand.** SETUP stops on
+`Install a printer or plotter  I / Continue Setup  C / Exit  CONTROL+X`, and
+its last screens are the ones that write the driver and font files.  Driving
+it needed a guard key that is not always `ENTER`, so
+`src/host/host_plat.c` now accepts a **comma-separated** `UEFIDOS_KBD_GUARD`
+(`UEFIDOS_KBD_GUARD='ENTER,C'`) and cycles the entries one per 250 ms; the
+guard used to be a single key handed out on every poll.  Rather than fight the
+remaining screens, `build/mk210run.py` finished the job: it copies
+`DISPLAY.DRV` (= `EGAHIRES.DRV`), `KEYBOARD.DRV` (= `KBDUS.DRV`), `MOUSE.DRV`,
+`SYSTEM.DRV`, `SOUND.DRV`, `COMM.DRV`, `FONTHI.FON`, `FONTHIUS.FON`,
+`MSDOSD.EXE` and the media's `WIN.INI` next to the SETUP-produced files, writes
+a `SYSTEM.INI` (2.x barely reads it -- see below), `CONFIG.SYS`
+(`FILES=40 / BUFFERS=20 / LASTDRIVE=D / EXECHIGH=ON / MOUSESPEED=2`) and a
+one-line `AUTOEXEC.BAT`, and `tools/make_tree_image.py` builds
+`build/w210r.img`.  `build/f32dir.py` (a tiny FAT32 extractor, both
+superfloppy and MBR images) is how the installed tree got off the image
+without running the emulator.
+
+**Why 2.10 is two-colour (measured, so nobody has to guess again).**
+`UEFIDOS_TRACE_OPEN=1` over a whole run: Windows 2.10 opens `WIN.COM`,
+`WIN200.BIN` (twice), `WIN200.OVL` (five times) and `WIN.INI` -- and **no
+`.DRV` and no `.FON` at all**.  The display code is compiled into
+`WIN200.OVL`; the file list the kernel would load lives in `WIN200.BIN` at
+file offset `8E67` (`SYSTEM.DRV KEYBOARD.DRV MOUSE.DRV DISPLAY.DRV SOUND.DRV
+COMM.DRV FONTS.FON OEMFONTS.FON GDI.EXE USER.EXE MSDOSD.EXE`), and it is never
+used here.  The planar stores say the same thing from the other side: over a
+full run every write uses graphics-controller **write mode 0, bit mask FFh, map
+mask 0Fh**, with `GC[0]`/`GC[1]` (set/reset, enable set/reset) at zero -- so
+all four planes receive the same byte and a pixel can only be index 0 or 15.
+`[colors]` from `WIN.INI` is ignored: a deliberately absurd scheme
+(`Window=255 0 0`, `TitleBar=255 255 0`, ...) produced byte-identical frames.
+`INT 10h AX=1200h BL=10h` is asked once (answered `BX=0003`, `BH=0` colour /
+`BL=3` = 256 KB) and `AX=1002h` programs the 16-colour EGA palette
+(`00 3C 3A 3E 39 3D 3B 3F ...`), so the card is colour-capable and `EGATEST.COM`
+proves it; the driver simply chooses two colours.  What still *looks* wrong is
+the 50 % dither, and that is what `SMOOTH` fixes -- `WIN210.BAT` therefore runs
+`SETVER`-free (`2.10` wants DOS 3.0-or-higher and is happy with 4.00) and ends
+with `SMOOTH ON`, `CD \W210`, `WIN`.
+
+**Open question for the next round.** If Windows 2.x would load its own
+`EGAHIRES.DRV` the desktop would be 16-colour.  The candidates are a `device=`
+line in `WIN.INI`'s `[windows]` section (the 1.x way of declaring drivers) or
+a different `WIN.COM` shape; both need a trace that shows a `.DRV` being
+opened before we can claim anything.
+

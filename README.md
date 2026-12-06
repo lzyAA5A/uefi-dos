@@ -504,6 +504,31 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.16.2) -- Windows/286 2.10 boots, and the two DOS bugs that were
+in its way.**  The 1988 four-disk Windows/286 build now reaches its MS-DOS
+Executive at **EGA 640x350 with legible text** (`build/v210_00005.png`), which
+even 2.03 never managed.  Two real bugs had to be fixed on the way.  First,
+`INT 21h AH=44h AL=08h` ("is this drive removable?") had been reading `BX` as a
+*handle*; Windows' SETUP scans `C:`..`Z:` with `BL` = drive number and gave up
+with `Setup could not find a hard disk drive on your system` because every
+drive answered "removable".  The handler now follows the spec (`BL` = drive,
+`AX=1` fixed / `0` removable) and falls back to the old handle answer for drive
+letters that are not mounted, so Windows 1.04's device-table probe keeps its
+character-device answer.  Second, the runaway-execution trap refused to run
+code at `FFFE:xxxx` -- but that is the high memory area, which Windows/286 asks
+our XMS driver for (`INT 2Fh AX=4300h/4310h`, `INT E1h AH=01h`) and then
+`call far`s into at linear `10BF3B`; the trap now exempts `CS >= FFF0` when
+A20 is open and the HMA is claimed.  The stick gains `W210\` and
+`WIN210.BAT` (`SMOOTH ON`, `CD \W210`, `WIN` -- no `SETVER` needed, 2.10 is
+happy with DOS 4.00), the harness gained a comma-separated
+`UEFIDOS_KBD_GUARD` that cycles (`'ENTER,C'`: SETUP's last screen wants `C`,
+every earlier one `ENTER`), and `WIN203.BAT` now turns `SMOOTH` on by itself.
+Measured detail worth knowing: 2.10 opens **no** `.DRV` and no `.FON` -- its
+display code lives in `WIN200.OVL` and writes every pixel with write mode 0 +
+map mask `0Fh`, so the desktop can only be two colours whatever `[colors]` in
+`WIN.INI` says (an absurd scheme produced byte-identical frames); the dither
+that remains is what `SMOOTH` turns into flat grey.
+
 **Newest (1.16.0) -- Windows 2.03's dither, and a switch that undoes it.** The
 previous round ended with 2.03 painting every fill as a dither.  This round
 measured what its display driver actually looks at, and the answer is
