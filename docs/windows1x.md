@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.16.5).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.16.6).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7657,3 +7657,68 @@ information is not in the framebuffer, and no post-processing can invent it.  A
 than 64K) with Enhanced Color Display`), and 2.03 opens no `.DRV` at all
 (verified again with the file trace: only `WIN200.BIN`, 5x`CON`,
 `WIN200.OVL` x3, `WIN.INI`), so the driver really is compiled in.
+
+## Round 75 -- SMOOTH, fourth rule: flatten the dither cell, not its neighbourhood (1.16.6)
+
+Following "继续完善 win203" and "顺便看看彩色".  Round 74's gate -- flatten a
+cell only when a *neighbouring* cell is pure paper -- is the reason `SMOOTH ON`
+still looked striped on 2.03: in a real desktop frame that gate never fires.
+
+**The measurement that killed the gate.**  Counting uniform blocks in
+`build/raw.ppm.00018.ppm` (the 5-colour desktop frame, 640x350):
+
+```
+block 2x2 uniform  39%      <- some
+block 4x4 uniform   2%      <- almost none
+block 8x8 uniform   0%      <- none at all
+```
+
+Zero pure 8x8 paper blocks in the whole frame, so a rule that *requires* one
+does nothing.  The period is 8 pixels **along a row**, not in both directions:
+an ASCII dump of paper rows reads `###..######..######..` (3 white, 2 black, 3
+white, repeating) and a glyph row reads `OO#.OO` with `OOOOOO` for the
+crossbar -- that is the letter's own 2-pixel stems with a 2-pixel gap, not
+missing pixels.  The glyphs are whole; the paper beneath them is the problem.
+
+**The rule.**  Walk the frame in 8-pixel cells and flatten a cell's paper
+pixels to the frame's weighted average tone **only when that cell holds BOTH
+paper colours** -- a cell that holds both is a dither.  A cell of one solid
+paper colour is a real white or black area (window frame, menu bar, title
+lettering, drive icons) and is left exactly as drawn.  Content colours are
+never touched.  One pass, no neighbour lookup, no 3x3 window.
+
+Results (`UEFIDOS_SMOOTH=1`, `UEFIDOS_GFX_DUMP`):
+
+* `build/dth203.png` -- 2.03: paper is one flat 147-grey tone (0x939393,
+  194,553 of 224,000 pixels), the file names keep their orange (17,789 px),
+  light magenta (3,480) and yellow (2,868); the title bar, menu bar and drive
+  icons survive because they are solid-colour cells.  The frame now matches the
+  offline prototype byte for byte (same SHA-256), which is how the C code was
+  checked before it went into the build.
+* `build/dth210.png` -- 2.10: untouched (two-colour frame -> the older
+  repeating-cell rule); ARRANGE.INF, CLOCK.EXE, CONTROL.EXE, SETUP.EXE,
+  WIN200.BIN all legible.
+* 1.01/1.04: same two-colour path as 2.10, no change.
+
+**What "colour" means for 2.03 (the second half of the request).**  The
+attribute-controller table 2.03 programs is `00 3C 3A 3E 39 3D 3B 3F` twice,
+which decodes (R = `(v>>4)&3`, G = `(v>>2)&3`, B = `v&3`, levels 0/21/42/63) to
+eight *warm* colours only: black, yellow, salmon, pale yellow, orange, yellow,
+light magenta, white.  There is **no grey entry at all**, so every "light grey"
+in the 2.03 UI is a black+white dither -- authentic 2.03-on-EGA, not an
+emulator fault, and the reason the desktop cannot simply be drawn in flat
+colours by the driver.  A 16-colour driver is not reachable either: the
+descriptor inside `WIN200.OVL` is already `DISPLAY : 133, 96, 72 : EGA (more
+than 64K) with Enhanced Color Display`, and 2.03 opens no `.DRV` file.
+
+**Also fixed this round (found by the EFI build's own warning).**
+`mouse_reset_all()` in `src/uefi/efi_plat.c` nested the move-sequence loop
+inside the array-clearing loop, so `i` came out as `2*MOUSE_MAX_DEV` and the
+next five statements wrote one element past the end of `g_dev_moves[]`,
+`g_dev_dx_now[]`, `g_dev_dy_now[]`, `g_dev_btn[]`, `g_dev_btn_live[]` and
+`g_dev_btn_changes[]` (`array subscript 16 is above array bounds of 'int[16]'`).
+Both loops are now flat and the warning is gone.
+
+itest: 96 passed / 0 failed.  `BOOTX64.EFI` 298,542 B, `BOOTIA32.EFI`
+290,948 B.  USB stick `D:` written from `build/usb` with
+`verify: 0 problem(s)`.

@@ -159,17 +159,21 @@ static void mouse_reset_all(void)
         g_dev_last_dy[i] = 0;
         g_dev_same[i] = 0;
     }
+    /* One loop for the 2*MOUSE_MAX_DEV arrays: the earlier version nested the
+     * move-seq loop inside this one, which left i == 2*MOUSE_MAX_DEV and wrote
+     * five zeros one element past the end of every array (the compiler said so
+     * and it was right). */
     for (i = 0; i < MOUSE_MAX_DEV + MOUSE_MAX_DEV; i++) {
         g_dev_moves[i] = 0;
-    g_poll_seq = 0;
-    g_rel_last_move = 0;
-    for (i = 0; i < MOUSE_MAX_DEV + MOUSE_MAX_DEV; i++) g_dev_move_seq[i] = 0;
+        g_dev_move_seq[i] = 0;
         g_dev_dx_now[i] = 0;
         g_dev_dy_now[i] = 0;
         g_dev_btn[i] = -1;
         g_dev_btn_live[i] = 0;
         g_dev_btn_changes[i] = 0;
     }
+    g_poll_seq = 0;
+    g_rel_last_move = 0;
     g_dev_btn_started = 1;
     g_mouse_last_buttons = -1;
 }
@@ -1490,43 +1494,38 @@ static void frame_paper(const u8 *fb, int w, int h)
     }
 }
 
-/* a cell drawn entirely in paper colours, and its average tone */
-static int cell_is_paper(const u8 *r0, const u8 *r1, int c, u32 *out)
+static int is_paper_px(u8 idx)
 {
-    int k;
-    u32 r = 0, g = 0, b = 0;
-    for (k = 0; k < SMOOTH_CELL; k++) {
-        u32 ca = gfx_pal[r0[c + k]];
-        u32 cb = gfx_pal[r1[c + k]];
-        u32 a = ca & 0xFFFFFFu, d = cb & 0xFFFFFFu;
-        if (a != g_sm_paper[0] && a != g_sm_paper[1]) return 0;
-        if (d != g_sm_paper[0] && d != g_sm_paper[1]) return 0;
-        r += ((ca >> 16) & 0xFFu) + ((cb >> 16) & 0xFFu);
-        g += ((ca >> 8) & 0xFFu) + ((cb >> 8) & 0xFFu);
-        b += (ca & 0xFFu) + (cb & 0xFFu);
-    }
-    *out = (((r >> 4) & 0xFFu) << 16) | (((g >> 4) & 0xFFu) << 8) | ((b >> 4) & 0xFFu);
-    return 1;
+    u32 v = gfx_pal[idx] & 0xFFFFFFu;
+    return v == g_sm_paper[0] || v == g_sm_paper[1];
 }
 
-static void row_smooth_paper(const u8 *row, const u8 *row2, int w, int n)
+/* The driver makes its "light grey" by dithering two palette colours: EGA has
+ * no grey, so an 8-pixel cell of the paper reads `###..###`.  Flatten exactly
+ * those cells -- a cell that holds both paper colours is a dither and becomes
+ * the frame's average tone; a cell of one solid paper colour is a real white
+ * or black area (window frame, icon, highlight) and is left alone.  Content
+ * colours are never touched, which is what keeps the list text in its own
+ * colour instead of turning the screen into stripes. */
+static void row_smooth_paper(const u8 *row, int w, int n)
 {
     int c, k, x;
     if (n > SMOOTH_MAXW) n = SMOOTH_MAXW;
     for (x = 0; x < n; x++) g_sm_ok[x] = 0;
-    if (w < 2 * SMOOTH_CELL) return;
+    if (w < SMOOTH_CELL) return;
     for (c = 0; c + SMOOTH_CELL <= w; c += SMOOTH_CELL) {
-        u32 flat;
-        int have = 0;
-        if (c >= SMOOTH_CELL && cell_is_paper(row, row2, c - SMOOTH_CELL, &flat)) have = 1;
-        else if (c + 2 * SMOOTH_CELL <= w && cell_is_paper(row, row2, c + SMOOTH_CELL, &flat)) have = 1;
-        if (!have) continue;
-        for (k = 0; k < SMOOTH_CELL && c + k < n; k++) {
+        int a = 0, b = 0;
+        for (k = 0; k < SMOOTH_CELL; k++) {
             u32 v = gfx_pal[row[c + k]] & 0xFFFFFFu;
-            if (v != g_sm_paper[0] && v != g_sm_paper[1]) continue;
-            g_sm_r[c + k] = (flat >> 16) & 0xFFu;
-            g_sm_g[c + k] = (flat >> 8) & 0xFFu;
-            g_sm_b[c + k] = flat & 0xFFu;
+            if (v == g_sm_paper[0]) a++;
+            else if (v == g_sm_paper[1]) b++;
+        }
+        if (!a || !b) continue;          /* solid paper, not a dither */
+        for (k = 0; k < SMOOTH_CELL && c + k < n; k++) {
+            if (!is_paper_px(row[c + k])) continue;
+            g_sm_r[c + k] = (g_sm_flat >> 16) & 0xFFu;
+            g_sm_g[c + k] = (g_sm_flat >> 8) & 0xFFu;
+            g_sm_b[c + k] = g_sm_flat & 0xFFu;
             g_sm_ok[c + k] = 1;
         }
     }
@@ -1596,7 +1595,7 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
             }
             if (g_gfx_smooth && !g_sm_ready) {
                 int n = (x1 < w) ? x1 : w;
-                if (g_sm_ncol > 2) row_smooth_paper(row, row2, w, n);
+                if (g_sm_ncol > 2) row_smooth_paper(row, w, n);
                 else row_smooth_cell(row, row2, w, n);
                 g_sm_ready = 1;
             }

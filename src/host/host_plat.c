@@ -563,54 +563,49 @@ static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8
                 }
             }
             if (ncol > 2) {
+                /* flatten the paper of every 8-pixel cell that is a dither
+                 * (holds both paper colours); solid paper cells stay as they
+                 * are, content colours are never touched */
+                static unsigned char *out;
+                static int cap2;
+                size_t need2 = (size_t)w * (size_t)h * 3u;
+                if ((int)need2 > cap2) {
+                    unsigned char *nn = (unsigned char *)realloc(out, need2);
+                    if (!nn) { fclose(f); return; }
+                    out = nn;
+                    cap2 = (int)need2;
+                }
                 for (int y = 0; y < h; y++) {
                     const unsigned char *r0 = rgb + (size_t)y * w * 3;
-                    const unsigned char *r1 = rgb + (size_t)((y + 1 < h) ? y + 1 : y) * w * 3;
+                    unsigned char *o = out + (size_t)y * w * 3;
                     int cov = 0;
                     for (int c = 0; c + 8 <= w; c += 8) {
-                        int have = 0;
-                        unsigned frgb[3] = {0, 0, 0};
+                        int a = 0, b = 0, k;
                         cov = c + 8;
-                        for (int side = 0; side < 2 && !have; side++) {
-                            int ref = side ? c + 8 : c - 8;
-                            unsigned ar = 0, ag = 0, ab = 0;
-                            int ok = 1;
-                            if (ref < 0 || ref + 8 > w) continue;
-                            for (int k = 0; k < 8; k++) {
-                                const unsigned char *a0 = r0 + (size_t)(ref + k) * 3;
-                                const unsigned char *a1 = r1 + (size_t)(ref + k) * 3;
-                                u32 c0 = ((u32)a0[0] << 16) | ((u32)a0[1] << 8) | a0[2];
-                                u32 c1 = ((u32)a1[0] << 16) | ((u32)a1[1] << 8) | a1[2];
-                                if ((c0 != p1 && c0 != p2) || (c1 != p1 && c1 != p2)) { ok = 0; break; }
-                                ar += a0[0] + a1[0];
-                                ag += a0[1] + a1[1];
-                                ab += a0[2] + a1[2];
-                            }
-                            if (ok) {
-                                frgb[0] = ar >> 4;
-                                frgb[1] = ag >> 4;
-                                frgb[2] = ab >> 4;
-                                have = 1;
-                            }
-                        }
-                        for (int k = 0; k < 8; k++) {
+                        for (k = 0; k < 8; k++) {
                             const unsigned char *p0 = r0 + (size_t)(c + k) * 3;
                             u32 c0 = ((u32)p0[0] << 16) | ((u32)p0[1] << 8) | p0[2];
-                            u8 pxf[3];
-                            if (have && (c0 == p1 || c0 == p2)) {
-                                pxf[0] = (u8)frgb[0];
-                                pxf[1] = (u8)frgb[1];
-                                pxf[2] = (u8)frgb[2];
+                            if (c0 == p1) a++;
+                            else if (c0 == p2) b++;
+                        }
+                        for (k = 0; k < 8; k++) {
+                            const unsigned char *p0 = r0 + (size_t)(c + k) * 3;
+                            unsigned char *q = o + (size_t)(c + k) * 3;
+                            u32 c0 = ((u32)p0[0] << 16) | ((u32)p0[1] << 8) | p0[2];
+                            if (a && b && (c0 == p1 || c0 == p2)) {
+                                q[0] = (unsigned char)((flat >> 16) & 0xFF);
+                                q[1] = (unsigned char)((flat >> 8) & 0xFF);
+                                q[2] = (unsigned char)(flat & 0xFF);
                             } else {
-                                pxf[0] = p0[0];
-                                pxf[1] = p0[1];
-                                pxf[2] = p0[2];
+                                q[0] = p0[0];
+                                q[1] = p0[1];
+                                q[2] = p0[2];
                             }
-                            fwrite(pxf, 1, 3, f);
                         }
                     }
-                    for (int x = cov; x < w; x++) fwrite(r0 + (size_t)x * 3, 1, 3, f);
+                    for (int x = cov; x < w; x++) memcpy(o + (size_t)x * 3, r0 + (size_t)x * 3, 3);
                 }
+                fwrite(out, 1, need2, f);
                 (void)flat;
                 fclose(f);
                 return;
