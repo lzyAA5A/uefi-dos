@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.16.6).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.16.7).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7722,3 +7722,35 @@ Both loops are now flat and the warning is gone.
 itest: 96 passed / 0 failed.  `BOOTX64.EFI` 298,542 B, `BOOTIA32.EFI`
 290,948 B.  USB stick `D:` written from `build/usb` with
 `verify: 0 problem(s)`.
+
+## Round 76 -- SMOOTH never worked on an incremental repaint (1.16.7)
+
+Following "win210+smooth on 同样还是那样".  The host harness could not have
+caught this one: it dumps whole frames, so `all` is always 1 there.  On a real
+panel almost every repaint is a dirty rectangle.
+
+**Two defects in the same few lines of `plat_video_gfx_show_dirty()`:**
+
+* **The row cache had no row number.**  `g_sm_ready` was a bare flag, reset per
+  row only for full frames (`if (!rows || all) g_sm_ready = 0;`).  For an
+  incremental repaint -- `rows[]` set, `all == 0` -- the flag stayed set, so the
+  FIRST dirty row's tones were reused for every later row: anything the guest
+  redrew came out smeared with another row's flat/content colours.  The cache
+  is now stamped with the source row (`g_sm_row`) and recomputed whenever the
+  row changes.
+* **The paper pair was only measured on a full frame**
+  (`if (g_gfx_smooth && all && !g_sm_frame_ready)`).  `SMOOTH ON` is typed in
+  the shell, long after the mode set that produced the only full frame, so the
+  measurement never ran: `g_sm_ncol` stayed 0, the code took the *two-colour*
+  branch (`row_smooth_cell`) and ran the repeating-cell rule over a colour
+  frame -- which is exactly "smooth on and it is still striped, only now in
+  black and white".  Affected 2.03 **and** 2.10, because both are multi-colour
+  frames when the desktop is up.  The paper is now measured lazily on the first
+  smooth pass whatever kind of repaint it is, and `plat_gfx_smooth()` throws
+  the in-flight measurement away when the switch moves.
+
+Both were silent: no warning, no crash, just wrong pixels, and only on
+hardware that repaints incrementally -- which is all of it.
+
+itest: 96 passed / 0 failed.  `BOOTX64.EFI` 298,531 B, `BOOTIA32.EFI`
+290,946 B (clean build, no warnings).

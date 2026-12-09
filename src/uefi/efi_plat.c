@@ -1210,7 +1210,13 @@ int plat_boot_blockdev(blockdev *bd)
 /* ---- graphics modes ------------------------------------------------ */
 static EFI_GRAPHICS_OUTPUT *g_gop;
 static int g_gfx_smooth;           /* 8x2 box smoothing on upscale    */
-static int g_sm_ready;             /* box sums of the current row pair */
+/* Which source row the g_sm_* cache belongs to.  A plain "ready" flag was
+ * wrong: an incremental repaint (rows[] set, all == 0) kept the flag set and
+ * reused the FIRST dirty row's tones for every later row, so anything the
+ * guest redrew came out smeared with another row's colours.  -1 = nothing
+ * cached. */
+static int g_sm_row = -1;
+static int g_sm_frame_ready;       /* the frame's paper pair is measured */
 static UINT32 g_gfx_scale = 1;     /* horizontal integer upscale        */
 static UINTN g_gfx_vy_num = 1;    /* vertical scale = vy_num / vy_den  */
 static UINTN g_gfx_vy_den = 1;
@@ -1389,7 +1395,16 @@ static void gfx_pal_build(const u8 *dac, int bgr)
     }
 }
 
-void plat_gfx_smooth(int on) { g_gfx_smooth = on ? 1 : 0; }
+void plat_gfx_smooth(int on)
+{
+    g_gfx_smooth = on ? 1 : 0;
+    /* Switching the switch invalidates everything measured so far: the paper
+     * pair was only ever measured on a full frame, so a switch turned on
+     * after the mode set used to leave it unknown (0 colours) and the
+     * two-colour rule then ran over a colour frame. */
+    g_sm_frame_ready = 0;
+    g_sm_row = -1;
+}
 int  plat_gfx_smooth_get(void) { return g_gfx_smooth; }
 
 /* SMOOTH: Windows 1.x/2.x paint their greys as 8-pixel dither cells (measured
@@ -1452,7 +1467,6 @@ static void row_smooth_cell(const u8 *row, const u8 *row2, int w, int n)
  * rule, and 1.01's solid fills are untouched by it.
  */
 static int g_sm_ncol;              /* distinct colours in the frame      */
-static int g_sm_frame_ready;
 static u32 g_sm_paper[2];          /* the paper pair, as 0xRRGGBB        */
 static u32 g_sm_flat;              /* their weighted average, 0xRRGGBB   */
 
@@ -1549,7 +1563,7 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
     u8 *base = (u8 *)(UINTN)g_gop->Mode->FrameBufferBase;
     UINTN fbsize = (UINTN)g_gop->Mode->FrameBufferSize;
     gfx_pal_build(dac, bgr);        /* the program may have reprogrammed the DAC */
-    g_sm_ready = 0;
+    g_sm_row = -1;
     if (all) g_sm_frame_ready = 0;  /* whole frame: re-measure the paper */
 
     for (int y = 0; y < h; y++) {
@@ -1588,16 +1602,18 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
             }
             u8 *dst = base + roff;
             const u8 *row2 = (y + 1 < h) ? (row + w) : row;
-            if (!rows || all) g_sm_ready = 0;   /* every row recomputed */
-            if (g_gfx_smooth && all && !g_sm_frame_ready) {
-                frame_paper(fb, w, h);
-                g_sm_frame_ready = 1;
-            }
-            if (g_gfx_smooth && !g_sm_ready) {
-                int n = (x1 < w) ? x1 : w;
-                if (g_sm_ncol > 2) row_smooth_paper(row, w, n);
-                else row_smooth_cell(row, row2, w, n);
-                g_sm_ready = 1;
+            if (g_gfx_smooth) {
+                if (!g_sm_frame_ready) {          /* measure lazily, any frame */
+                    frame_paper(fb, w, h);
+                    g_sm_frame_ready = 1;
+                    g_sm_row = -1;
+                }
+                if (g_sm_row != y) {              /* this row, not the last one */
+                    int n = (x1 < w) ? x1 : w;
+                    if (g_sm_ncol > 2) row_smooth_paper(row, w, n);
+                    else row_smooth_cell(row, row2, w, n);
+                    g_sm_row = y;
+                }
             }
             for (int x = x0; x < x1; x++) {
                 u32 px = gfx_pal[row[x]];
