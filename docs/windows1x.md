@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.16.4).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.16.5).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7601,3 +7601,59 @@ Nothing here changes a machine with one relative device: the harness confirms
 **Open**: the Huawei case has not been verified on that machine yet.  The user
 has `MOUSE` on the stick; the `source:` line and the per-device table say whether
 the touchpad or the mouse is the one moving the pointer.
+
+## Round 74 -- SMOOTH, third rule: the paper is a colour pair, not a pattern (1.16.5)
+
+Following "继续完善 win203".  Round 72/73 shipped a repeating-cell rule; it
+flattens the desktop but still leaves the file list speckled.  This round
+measured what a 2.03 frame actually contains instead of guessing again.
+
+**The measurement.**  A raw desktop frame (`r1.ppm.00007.ppm`, 640x350) uses
+FIVE colours in the whole picture:
+
+```
+(252,252,252) white   52.2%   <- paper
+(0,0,0)       black   37.0%   <- paper
+(252,168,84)  orange   7.9%   <- the file names
+(252,168,252) magenta  1.6%
+(252,252,0)   yellow   1.3%   <- the scroll bar
+```
+
+So the "stripes" are a two-colour dither that *is* the paper, and the text is
+drawn in colours of its own.  Window 1.01/1.04, by contrast, use exactly two
+colours for the entire desktop.
+
+**The rule.**  Count the frame's colours, pick the two most frequent as the
+"paper pair", and flatten a pixel to their weighted average only when its colour
+is one of those two.  Every other colour is content and is written out exactly
+as the driver drew it, so no glyph pixel can be lost.
+
+Two details that mattered:
+
+* **Count by COLOUR, not by palette index.**  The first attempt used indices and
+  left half the black behind as stripes: the attribute-controller values Windows
+  programs map several indices onto the same RGB, so an index histogram splits
+  the paper in two.  Counting 0xRRGGBB fixes it (measured flat tone 153/164 vs
+  147 by hand).
+* **A cell only gets flattened when a neighbour cell is pure paper** (all 16
+  pixels of the 8x2 cell are paper colours).  Without that gate a monochrome
+  window body -- 2.10's black client area with white text -- qualified as
+  "paper" and was averaged into grey, glyphs and all.  The gate is what keeps
+  2.10 (which has no colour in the frame at all) on the older repeating-cell
+  rule and leaves 1.01/1.04 completely untouched.
+
+Results in the harness (`UEFIDOS_SMOOTH=1`, `UEFIDOS_GFX_DUMP`):
+
+* `build/m203.png` -- 2.03: flat grey paper, orange file names visible, yellow
+  scroll bar; 91.8% of the frame is one tone.
+* `build/m210b.png` -- 2.10: unchanged, still clean and crisp.
+* `build/m101.png` -- 1.01: byte-for-byte unchanged (two-colour frame).
+
+**Still inherent.**  2.03's driver dithers the glyphs themselves as well as the
+paper, so the letters read as orange dots rather than solid strokes; that
+information is not in the framebuffer, and no post-processing can invent it.  A
+16-colour driver would not dither at all -- but the descriptor inside
+`WIN200.OVL` is the colour EGA one already (`DISPLAY : 133, 96, 72 : EGA (more
+than 64K) with Enhanced Color Display`), and 2.03 opens no `.DRV` at all
+(verified again with the file trace: only `WIN200.BIN`, 5x`CON`,
+`WIN200.OVL` x3, `WIN.INI`), so the driver really is compiled in.

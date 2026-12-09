@@ -529,6 +529,93 @@ static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8
             rgb[i * 3 + 1] = (u8)(dac[idx * 3 + 1] << 2);
             rgb[i * 3 + 2] = (u8)(dac[idx * 3 + 2] << 2);
         }
+        {
+            /* the frame's paper: its two most frequent colours, counted by
+             * colour because several indices can share one RGB */
+            static u32 col[32], cnt[32];
+            int ncol = 0, t1 = -1, t2 = -1;
+            u32 p1 = 0, p2 = 1, flat = 0;
+            for (int i = 0; i < w * h; i++) {
+                u32 c = ((u32)rgb[i * 3 + 0] << 16) | ((u32)rgb[i * 3 + 1] << 8) | rgb[i * 3 + 2];
+                int j;
+                for (j = 0; j < ncol; j++) if (col[j] == c) break;
+                if (j == ncol) {
+                    if (ncol >= 32) continue;
+                    col[ncol] = c;
+                    cnt[ncol] = 0;
+                    ncol++;
+                }
+                cnt[j]++;
+            }
+            for (int j = 0; j < ncol; j++) {
+                if (t1 < 0 || cnt[j] > cnt[t1]) { t2 = t1; t1 = j; }
+                else if (t2 < 0 || cnt[j] > cnt[t2]) t2 = j;
+            }
+            if (ncol > 2 && t1 >= 0 && t2 >= 0) {
+                u32 tot = cnt[t1] + cnt[t2];
+                p1 = col[t1];
+                p2 = col[t2];
+                if (tot) {
+                    unsigned r = (unsigned)((((p1 >> 16) & 0xFFu) * cnt[t1] + ((p2 >> 16) & 0xFFu) * cnt[t2]) / tot);
+                    unsigned g = (unsigned)((((p1 >> 8) & 0xFFu) * cnt[t1] + ((p2 >> 8) & 0xFFu) * cnt[t2]) / tot);
+                    unsigned bb = (unsigned)(((p1 & 0xFFu) * cnt[t1] + (p2 & 0xFFu) * cnt[t2]) / tot);
+                    flat = ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (bb & 0xFF);
+                }
+            }
+            if (ncol > 2) {
+                for (int y = 0; y < h; y++) {
+                    const unsigned char *r0 = rgb + (size_t)y * w * 3;
+                    const unsigned char *r1 = rgb + (size_t)((y + 1 < h) ? y + 1 : y) * w * 3;
+                    int cov = 0;
+                    for (int c = 0; c + 8 <= w; c += 8) {
+                        int have = 0;
+                        unsigned frgb[3] = {0, 0, 0};
+                        cov = c + 8;
+                        for (int side = 0; side < 2 && !have; side++) {
+                            int ref = side ? c + 8 : c - 8;
+                            unsigned ar = 0, ag = 0, ab = 0;
+                            int ok = 1;
+                            if (ref < 0 || ref + 8 > w) continue;
+                            for (int k = 0; k < 8; k++) {
+                                const unsigned char *a0 = r0 + (size_t)(ref + k) * 3;
+                                const unsigned char *a1 = r1 + (size_t)(ref + k) * 3;
+                                u32 c0 = ((u32)a0[0] << 16) | ((u32)a0[1] << 8) | a0[2];
+                                u32 c1 = ((u32)a1[0] << 16) | ((u32)a1[1] << 8) | a1[2];
+                                if ((c0 != p1 && c0 != p2) || (c1 != p1 && c1 != p2)) { ok = 0; break; }
+                                ar += a0[0] + a1[0];
+                                ag += a0[1] + a1[1];
+                                ab += a0[2] + a1[2];
+                            }
+                            if (ok) {
+                                frgb[0] = ar >> 4;
+                                frgb[1] = ag >> 4;
+                                frgb[2] = ab >> 4;
+                                have = 1;
+                            }
+                        }
+                        for (int k = 0; k < 8; k++) {
+                            const unsigned char *p0 = r0 + (size_t)(c + k) * 3;
+                            u32 c0 = ((u32)p0[0] << 16) | ((u32)p0[1] << 8) | p0[2];
+                            u8 pxf[3];
+                            if (have && (c0 == p1 || c0 == p2)) {
+                                pxf[0] = (u8)frgb[0];
+                                pxf[1] = (u8)frgb[1];
+                                pxf[2] = (u8)frgb[2];
+                            } else {
+                                pxf[0] = p0[0];
+                                pxf[1] = p0[1];
+                                pxf[2] = p0[2];
+                            }
+                            fwrite(pxf, 1, 3, f);
+                        }
+                    }
+                    for (int x = cov; x < w; x++) fwrite(r0 + (size_t)x * 3, 1, 3, f);
+                }
+                (void)flat;
+                fclose(f);
+                return;
+            }
+        }
         for (int y = 0; y < h; y++) {
             const unsigned char *r0 = rgb + (size_t)y * w * 3;
             const unsigned char *r1 = rgb + (size_t)((y + 1 < h) ? y + 1 : y) * w * 3;

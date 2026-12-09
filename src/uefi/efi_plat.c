@@ -1402,7 +1402,7 @@ int  plat_gfx_smooth_get(void) { return g_gfx_smooth; }
 static u32 g_sm_r[SMOOTH_MAXW], g_sm_g[SMOOTH_MAXW], g_sm_b[SMOOTH_MAXW];
 static u8  g_sm_ok[SMOOTH_MAXW];
 
-static void row_smooth(const u8 *row, const u8 *row2, int w, int n)
+static void row_smooth_cell(const u8 *row, const u8 *row2, int w, int n)
 {
     int c, k, x;
     if (n > SMOOTH_MAXW) n = SMOOTH_MAXW;
@@ -1433,6 +1433,105 @@ static void row_smooth(const u8 *row, const u8 *row2, int w, int n)
     }
 }
 
+/* The second, stronger rule, for a frame that carries colour.
+ *
+ * Measured on a real 2.03 desktop frame (640x350): the whole picture uses five
+ * colours -- white 52.2%, black 37.0% (those two ARE the paper dither), orange
+ * 7.9% (the file names), magenta 1.6%, yellow 1.3% (the scroll bar).  Two
+ * things follow: the paper is the frame's two most frequent *colours* (by
+ * colour, not by palette index -- the attribute controller maps several indices
+ * to the same RGB, and an index histogram then flattens only half the dither),
+ * and a cell drawn entirely in paper colours is a dither fill whose average is
+ * the grey a CRT showed.  Pixels of any other colour are content and keep
+ * their own colour, so no glyph pixel is ever lost.  Windows 1.01/1.04 use
+ * their whole desktop in two colours; those frames keep the repeating-cell
+ * rule, and 1.01's solid fills are untouched by it.
+ */
+static int g_sm_ncol;              /* distinct colours in the frame      */
+static int g_sm_frame_ready;
+static u32 g_sm_paper[2];          /* the paper pair, as 0xRRGGBB        */
+static u32 g_sm_flat;              /* their weighted average, 0xRRGGBB   */
+
+static void frame_paper(const u8 *fb, int w, int h)
+{
+    static u32 col[32], cnt[32];
+    int ncol = 0, i, j;
+    g_sm_flat = 0;
+    g_sm_paper[0] = g_sm_paper[1] = 0;
+    for (i = 0; i < w * h; i++) {
+        u32 c = gfx_pal[fb[i]] & 0xFFFFFFu;
+        for (j = 0; j < ncol; j++) if (col[j] == c) break;
+        if (j == ncol) {
+            if (ncol >= 32) continue;
+            col[ncol] = c;
+            cnt[ncol] = 0;
+            ncol++;
+        }
+        cnt[j]++;
+    }
+    g_sm_ncol = ncol;
+    if (ncol < 3) return;                     /* two-colour desktop */
+    {
+        int t1 = -1, t2 = -1;
+        for (j = 0; j < ncol; j++) {
+            if (t1 < 0 || cnt[j] > cnt[t1]) { t2 = t1; t1 = j; }
+            else if (t2 < 0 || cnt[j] > cnt[t2]) t2 = j;
+        }
+        if (t1 < 0 || t2 < 0) return;
+        g_sm_paper[0] = col[t1] & 0xFFFFFFu;
+        g_sm_paper[1] = col[t2] & 0xFFFFFFu;
+        {
+            u32 tot = cnt[t1] + cnt[t2];
+            if (!tot) return;
+            g_sm_flat = (((((col[t1] >> 16) & 0xFFu) * cnt[t1] + ((col[t2] >> 16) & 0xFFu) * cnt[t2]) / tot) << 16)
+                      | (((((col[t1] >> 8) & 0xFFu) * cnt[t1] + ((col[t2] >> 8) & 0xFFu) * cnt[t2]) / tot) << 8)
+                      |  (((col[t1] & 0xFFu) * cnt[t1] + (col[t2] & 0xFFu) * cnt[t2]) / tot);
+        }
+    }
+}
+
+/* a cell drawn entirely in paper colours, and its average tone */
+static int cell_is_paper(const u8 *r0, const u8 *r1, int c, u32 *out)
+{
+    int k;
+    u32 r = 0, g = 0, b = 0;
+    for (k = 0; k < SMOOTH_CELL; k++) {
+        u32 ca = gfx_pal[r0[c + k]];
+        u32 cb = gfx_pal[r1[c + k]];
+        u32 a = ca & 0xFFFFFFu, d = cb & 0xFFFFFFu;
+        if (a != g_sm_paper[0] && a != g_sm_paper[1]) return 0;
+        if (d != g_sm_paper[0] && d != g_sm_paper[1]) return 0;
+        r += ((ca >> 16) & 0xFFu) + ((cb >> 16) & 0xFFu);
+        g += ((ca >> 8) & 0xFFu) + ((cb >> 8) & 0xFFu);
+        b += (ca & 0xFFu) + (cb & 0xFFu);
+    }
+    *out = (((r >> 4) & 0xFFu) << 16) | (((g >> 4) & 0xFFu) << 8) | ((b >> 4) & 0xFFu);
+    return 1;
+}
+
+static void row_smooth_paper(const u8 *row, const u8 *row2, int w, int n)
+{
+    int c, k, x;
+    if (n > SMOOTH_MAXW) n = SMOOTH_MAXW;
+    for (x = 0; x < n; x++) g_sm_ok[x] = 0;
+    if (w < 2 * SMOOTH_CELL) return;
+    for (c = 0; c + SMOOTH_CELL <= w; c += SMOOTH_CELL) {
+        u32 flat;
+        int have = 0;
+        if (c >= SMOOTH_CELL && cell_is_paper(row, row2, c - SMOOTH_CELL, &flat)) have = 1;
+        else if (c + 2 * SMOOTH_CELL <= w && cell_is_paper(row, row2, c + SMOOTH_CELL, &flat)) have = 1;
+        if (!have) continue;
+        for (k = 0; k < SMOOTH_CELL && c + k < n; k++) {
+            u32 v = gfx_pal[row[c + k]] & 0xFFFFFFu;
+            if (v != g_sm_paper[0] && v != g_sm_paper[1]) continue;
+            g_sm_r[c + k] = (flat >> 16) & 0xFFu;
+            g_sm_g[c + k] = (flat >> 8) & 0xFFu;
+            g_sm_b[c + k] = flat & 0xFFu;
+            g_sm_ok[c + k] = 1;
+        }
+    }
+}
+
 void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
                                const u8 *rows, const u16 *lo, const u16 *hi, int all)
 {
@@ -1452,6 +1551,7 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
     UINTN fbsize = (UINTN)g_gop->Mode->FrameBufferSize;
     gfx_pal_build(dac, bgr);        /* the program may have reprogrammed the DAC */
     g_sm_ready = 0;
+    if (all) g_sm_frame_ready = 0;  /* whole frame: re-measure the paper */
 
     for (int y = 0; y < h; y++) {
         int x0 = 0, x1 = w;
@@ -1490,9 +1590,14 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
             u8 *dst = base + roff;
             const u8 *row2 = (y + 1 < h) ? (row + w) : row;
             if (!rows || all) g_sm_ready = 0;   /* every row recomputed */
+            if (g_gfx_smooth && all && !g_sm_frame_ready) {
+                frame_paper(fb, w, h);
+                g_sm_frame_ready = 1;
+            }
             if (g_gfx_smooth && !g_sm_ready) {
                 int n = (x1 < w) ? x1 : w;
-                row_smooth(row, row2, w, n);
+                if (g_sm_ncol > 2) row_smooth_paper(row, row2, w, n);
+                else row_smooth_cell(row, row2, w, n);
                 g_sm_ready = 1;
             }
             for (int x = x0; x < x1; x++) {
