@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.16.3).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.16.4).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7561,3 +7561,43 @@ planar store uses map mask `0Fh` with the same byte in all four planes, so the
 composite index can only be 0 or 15 and every "grey" has to be a pattern.  A
 16-colour EGA driver would not need the pattern at all.  That is the next thread
 (`DISPLAY.DRV` selection), not a smoothing problem.
+
+## Round 73 -- two hands, one pointer: the touchpad that shook the mouse (1.16.4)
+
+Report from a Huawei MatePad D14: the pointer shakes / flies while a wired mouse
+is in use.  The host harness cannot reproduce it (it has no absolute-pointer
+device), so this round is reasoning from the code plus a rule that cannot hurt a
+machine with only one real device.
+
+Three things in `plat_mouse_poll()` (`src/uefi/efi_plat.c`) could put a second
+hand on the pointer:
+
+1. **Absolute devices steered whenever no relative device moved in that single
+   poll.**  A laptop firmware commonly publishes the *touchpad* as an
+   `AbsolutePointer` and the *wired mouse* as a `SimplePointer`.  Both describe
+   the same hand, and the relative device is legitimately silent for a poll at a
+   time, so the touchpad's position was converted into a delta and added on top.
+   Now an absolute handle only speaks when **no relative device has moved for
+   `REL_HOLD_POLLS` = 250 polls (~0.5 s)**: a moving mouse holds the pointer, and
+   after the user switches to the touchpad it takes over half a second later.
+   The shell's `MOUSE` command prints which source is in charge
+   (`source: relative ...` / `source: absolute only ...`).
+2. **A per-unit deadband on absolute devices.**  A touchpad's absolute position
+   wanders by a count or two while the finger rests, and the 1280/span mapping
+   turned that into motion.  Scaled deltas below 2 counts are now dropped.
+3. **The per-axis fill borrowed an axis from any device, ever.**  When the
+   winner reports X but no Y, the Y axis was taken from whichever handle
+   reported one -- including a handle that reported a single count minutes
+   earlier, which then kept steering that axis.  The fill now requires the
+   donor device to have moved within the last 8 polls.
+
+Also: the per-poll clamp dropped from 96 counts to **32** counts (16 px, i.e.
+8000 px/s at the 2 ms polling rate).  A hand cannot exceed that; a glitch can,
+and 96 counts per poll was enough to throw the pointer across the screen.
+
+Nothing here changes a machine with one relative device: the harness confirms
+`--itest` 96 passed / 0 failed and Windows 1.01/1.04 still reach their desktops.
+
+**Open**: the Huawei case has not been verified on that machine yet.  The user
+has `MOUSE` on the stick; the `source:` line and the per-device table say whether
+the touchpad or the mouse is the one moving the pointer.

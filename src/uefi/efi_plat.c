@@ -55,6 +55,19 @@ static int g_abs_have_last[MOUSE_MAX_DEV];
 static int g_dev_last_dx[MOUSE_MAX_DEV], g_dev_last_dy[MOUSE_MAX_DEV];
 static int g_dev_same[MOUSE_MAX_DEV];
 static int g_dev_moves[MOUSE_MAX_DEV + MOUSE_MAX_DEV];  /* diagnostics */
+/* Absolute devices are a fallback, not a second hand.  A laptop whose firmware
+ * publishes the touchpad as an absolute pointer AND the wired mouse as a simple
+ * pointer has two handles describing the same hand, and letting both steer the
+ * pointer is what makes it shake.  A relative device that moved holds the
+ * pointer for REL_HOLD_POLLS polls (~0.5 s); absolute handles only speak when
+ * no relative device has moved for that long. */
+#define REL_HOLD_POLLS 250
+static unsigned long g_poll_seq;
+static unsigned long g_rel_last_move;
+/* The last poll in which each device reported movement.  The per-axis fill
+ * below must only borrow an axis from a device that is moving *now*: a handle
+ * that reported one count a second ago must not keep steering that axis. */
+static unsigned long g_dev_move_seq[MOUSE_MAX_DEV + MOUSE_MAX_DEV];
 static int g_dev_dx_now[MOUSE_MAX_DEV + MOUSE_MAX_DEV];
 static int g_dev_dy_now[MOUSE_MAX_DEV + MOUSE_MAX_DEV];
 /* The last NON-ZERO counts the firmware itself reported, before any halving or
@@ -79,7 +92,10 @@ static int live_buttons(int *live_count);
 static int g_ps2_packets;        /* packets the i8042 fallback decoded */
 static int g_ps2_armed;          /* forward: defined again next to PS/2 code */
 #define DEV_STUCK_REPEATS 128    /* identical reports in a row -> ignore */
-#define MOUSE_POLL_CLAMP 96      /* counts we are willing to believe per poll */
+#define MOUSE_POLL_CLAMP 32      /* counts we are willing to believe per poll
+                                  * (32 counts = 16 px, i.e. 8000 px/s at the
+                                  * 2 ms polling rate -- faster than any hand,
+                                  * slower than a glitch) */
 
 /* The firmware writes these structures with the EDK2 layout.  A wrong field
  * width compiles happily and then misplaces EVERY reading (see the note in
@@ -145,6 +161,9 @@ static void mouse_reset_all(void)
     }
     for (i = 0; i < MOUSE_MAX_DEV + MOUSE_MAX_DEV; i++) {
         g_dev_moves[i] = 0;
+    g_poll_seq = 0;
+    g_rel_last_move = 0;
+    for (i = 0; i < MOUSE_MAX_DEV + MOUSE_MAX_DEV; i++) g_dev_move_seq[i] = 0;
         g_dev_dx_now[i] = 0;
         g_dev_dy_now[i] = 0;
         g_dev_btn[i] = -1;
@@ -248,6 +267,13 @@ void plat_mouse_detail(void)
     int i;
     (void)plat_mouse_present();
     plat_puts("mouse: relative devices (winner-take-one, each poll)\n");
+    plat_puts("  source: ");
+    if (g_poll_seq && (g_poll_seq - g_rel_last_move) <= REL_HOLD_POLLS)
+        plat_puts("relative (a simple-pointer moved in the last half second)\n");
+    else if (g_rel_last_move)
+        plat_puts("absolute (no relative movement for a while; absolute handles may steer)\n");
+    else
+        plat_puts("absolute only (no relative device has ever moved)\n");
     for (i = 0; i < g_mouse_used; i++) {
         plat_puts("  dev ");
         put_int(i);
@@ -532,6 +558,7 @@ int plat_mouse_poll(int *dx, int *dy, int *buttons)
     if (!dx || !dy || !buttons) return 0;
     if (plat_mouse_present()) {
         int btns;
+        g_poll_seq++;
         fw_pump_events();   /* let the firmware driver produce input */
         /* Nothing has ever moved: give the firmware's own drivers a real
          * slice of time, but only every eighth poll so a machine that simply
@@ -583,6 +610,10 @@ int plat_mouse_poll(int *dx, int *dy, int *buttons)
             g_dev_dy_now[i] = vy;
             if (g_dev_same[i] >= DEV_STUCK_REPEATS) continue;
             mag = (vx < 0 ? -vx : vx) + (vy < 0 ? -vy : vy);
+            if (mag > 0) {
+                g_rel_last_move = g_poll_seq;
+                g_dev_move_seq[i] = g_poll_seq;
+            }
             if (mag > bestmag) {
                 bestmag = mag;
                 best = i;
@@ -598,6 +629,7 @@ int plat_mouse_poll(int *dx, int *dy, int *buttons)
                 for (k = 0; k < g_mouse_used; k++) {
                     int v = g_dev_dx_now[k], m;
                     if (g_dev_same[k] >= DEV_STUCK_REPEATS) continue;
+                    if ((g_poll_seq - g_dev_move_seq[k]) > 8) continue;
                     m = (v < 0 ? -v : v);
                     if (m > mag) { mag = m; ax = v; }
                 }
@@ -607,6 +639,7 @@ int plat_mouse_poll(int *dx, int *dy, int *buttons)
                 for (k = 0; k < g_mouse_used; k++) {
                     int v = g_dev_dy_now[k], m;
                     if (g_dev_same[k] >= DEV_STUCK_REPEATS) continue;
+                    if ((g_poll_seq - g_dev_move_seq[k]) > 8) continue;
                     m = (v < 0 ? -v : v);
                     if (m > mag) { mag = m; ay = v; }
                 }
@@ -619,7 +652,7 @@ int plat_mouse_poll(int *dx, int *dy, int *buttons)
          * 640-pixel width maps onto the device's own range.  It only speaks when
          * no relative device moved -- an absolute device and a relative device
          * are the same hand far more often than they are two hands. */
-        if (best < 0) {
+        if (best < 0 && (g_poll_seq - g_rel_last_move) > REL_HOLD_POLLS) {
             for (i = 0; i < g_abs_used; i++) {
                 UINT64 minx = 0, maxx = 1, miny = 0, maxy = 1, spanx, spany;
                 INT64 ax, ay;
@@ -667,7 +700,9 @@ int plat_mouse_poll(int *dx, int *dy, int *buttons)
                 g_dev_dx_now[MOUSE_MAX_DEV + i] = vx;
                 g_dev_dy_now[MOUSE_MAX_DEV + i] = vy;
                 mag = (vx < 0 ? -vx : vx) + (vy < 0 ? -vy : vy);
-                if (mag == 0) continue;
+                /* A touchpad's absolute position wanders by a unit or two even
+                 * when the finger is still; one count is not a hand. */
+                if (mag < 2) continue;
                 if (mag > bestmag) {
                     bestmag = mag;
                     best = MOUSE_MAX_DEV + i;
