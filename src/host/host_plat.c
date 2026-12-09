@@ -491,6 +491,19 @@ int plat_video_gfx_begin(int w, int h)
     return 0;
 }
 
+/* UEFIDOS_SMOOTH=1 reproduces, on the host, what the UEFI platform layer does
+ * with SMOOTH on: an 8x2 box average over the palette-expanded frame, so a
+ * Windows 1.x/2.x dither cell (0x86, 0xAA/0x55, 0xE0 ...) becomes one flat
+ * tone instead of a stripe pattern.  Without it the dumped frames show the raw
+ * dither, which is what a 640x350 CRT averaged away and a modern panel does
+ * not. */
+static int host_smooth_env(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("UEFIDOS_SMOOTH") ? 1 : 0;
+    return on;
+}
+
 /* dump the 8bpp framebuffer as a P6 PPM (the tests convert it to PNG) */
 static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8 *dac)
 {
@@ -499,13 +512,68 @@ static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8
     char hdr[32];
     int n = snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", w, h);
     fwrite(hdr, 1, (size_t)n, f);
+    if (host_smooth_env()) {
+        /* sliding 8-wide, 2-tall box over the expanded frame */
+        static unsigned char *rgb;
+        static int cap;
+        size_t need = (size_t)w * (size_t)h * 3u;
+        if ((int)need > cap) {
+            unsigned char *nn = (unsigned char *)realloc(rgb, need);
+            if (!nn) { fclose(f); return; }
+            rgb = nn;
+            cap = (int)need;
+        }
+        for (int i = 0; i < w * h; i++) {
+            u8 idx = fb[i];
+            rgb[i * 3 + 0] = (u8)(dac[idx * 3 + 0] << 2);
+            rgb[i * 3 + 1] = (u8)(dac[idx * 3 + 1] << 2);
+            rgb[i * 3 + 2] = (u8)(dac[idx * 3 + 2] << 2);
+        }
+        for (int y = 0; y < h; y++) {
+            const unsigned char *r0 = rgb + (size_t)y * w * 3;
+            const unsigned char *r1 = rgb + (size_t)((y + 1 < h) ? y + 1 : y) * w * 3;
+            /* One tone per repeating 8-pixel dither cell; everything else is
+             * copied through untouched, so glyphs keep their edges. */
+            int cov = 0;
+            for (int c = 0; c + 16 <= w; c += 8) {
+                cov = c + 8;
+                unsigned ar = 0, ag = 0, ab = 0;
+                int same = 1;
+                for (int k = 0; k < 8; k++) {
+                    const unsigned char *p0 = r0 + (size_t)(c + k) * 3;
+                    const unsigned char *p1 = r1 + (size_t)(c + k) * 3;
+                    const unsigned char *q0 = r0 + (size_t)(c + 8 + k) * 3;
+                    const unsigned char *q1 = r1 + (size_t)(c + 8 + k) * 3;
+                    ar += p0[0] + p1[0];
+                    ag += p0[1] + p1[1];
+                    ab += p0[2] + p1[2];
+                    if (q0[0] != p0[0] || q0[1] != p0[1] || q0[2] != p0[2] ||
+                        q1[0] != p1[0] || q1[1] != p1[1] || q1[2] != p1[2]) same = 0;
+                }
+                if (!same) {
+                    for (int k = 0; k < 8; k++) fwrite(r0 + (size_t)(c + k) * 3, 1, 3, f);
+                    continue;
+                }
+                {
+                    u8 px[3];
+                    px[0] = (u8)(ar >> 4);
+                    px[1] = (u8)(ag >> 4);
+                    px[2] = (u8)(ab >> 4);
+                    for (int k = 0; k < 8; k++) fwrite(px, 1, 3, f);
+                }
+            }
+            for (int x = cov; x < w; x++) fwrite(r0 + (size_t)x * 3, 1, 3, f);
+        }
+        fclose(f);
+        return;
+    }
     for (int i = 0; i < w * h; i++) {
         u8 idx = fb[i];
-        u8 rgb[3];
-        rgb[0] = (u8)(dac[idx * 3 + 0] << 2);
-        rgb[1] = (u8)(dac[idx * 3 + 1] << 2);
-        rgb[2] = (u8)(dac[idx * 3 + 2] << 2);
-        fwrite(rgb, 1, 3, f);
+        u8 rgb3[3];
+        rgb3[0] = (u8)(dac[idx * 3 + 0] << 2);
+        rgb3[1] = (u8)(dac[idx * 3 + 1] << 2);
+        rgb3[2] = (u8)(dac[idx * 3 + 2] << 2);
+        fwrite(rgb3, 1, 3, f);
     }
     fclose(f);
 }

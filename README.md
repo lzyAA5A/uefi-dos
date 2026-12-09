@@ -504,6 +504,7 @@ both inside. `make_release.ps1` rebuilds that package from source.
 
 ## Status
 
+**Newest (1.16.3) -- SMOOTH now flattens the dither cell it was aimed at.** Windows 1.x/2.x paint their greys as 8-pixel cells (a 2.03 row reads `#.#.#.#.###..######..######..`), so 1.16.0's 2x2 box turned a period-8 pattern into a coarser pattern instead of removing it -- which is why `SMOOTH ON` still looked striped on the laptop. SMOOTH now walks the frame in 8-pixel cells and flattens a cell only when the cell *repeats* (cell c equal to cell c+1 over both scan lines); everything else, text included, is left pixel-sharp. Windows 1.01/1.04 are untouched (they draw solid fills, so no cell repeats), Windows 2.10's Executive now renders completely clean, and 2.03's background is flat instead of striped. The host harness applies the same rule under `UEFIDOS_SMOOTH=1`, so `UEFIDOS_GFX_DUMP` frames show what the panel will show. Remaining 2.03 noise is not smoothing but the fact that its display driver runs in two colours and must dither every fill.
 **Newest (1.16.2) -- Windows/286 2.10 boots, and the two DOS bugs that were
 in its way.**  The 1988 four-disk Windows/286 build now reaches its MS-DOS
 Executive at **EGA 640x350 with legible text** (`build/v210_00005.png`), which

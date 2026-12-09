@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.16.2).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.16.3).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7509,3 +7509,55 @@ line in `WIN.INI`'s `[windows]` section (the 1.x way of declaring drivers) or
 a different `WIN.COM` shape; both need a trace that shows a `.DRV` being
 opened before we can claim anything.
 
+## Round 72 -- SMOOTH on real hardware: the box was too small for the dither cell (1.16.3)
+
+The 1.16.0/1.16.1 SMOOTH switch averaged a 2x2 source neighbourhood during the
+GOP upscale.  On the laptop the user reported that `SMOOTH ON` + `WIN203.BAT`
+still looked striped -- "只不过成黑白的了", i.e. the palette fix of 1.16.0 had
+taken effect (no more magenta soup) but the pattern was still there.
+
+**Measurement, not guesswork.**  A 2.03 frame dumped by the host harness
+(`build/raw.ppm.00008.ppm`, 640x350) row-decoded as
+
+```
+row 40 : #.#.#.#.###..######..######..######..######..######..######..###
+row 41 : #.##.#..###..######..###........................................
+row 200: #.#.#.#.###..###..#..###..#..######.#######..###..#..###..#..###
+```
+
+so the fills are **8-pixel cells** (a run of six set pixels, two clear) with a
+one-pixel checker prefix -- the period of the dither is the character cell, not
+two pixels.  A 2x2 box average over a period-8 pattern does not flatten it; it
+only turns it into a coarser pattern, which is exactly what the user kept
+seeing.  An unconditional 8x2 box (tried next) does flatten it -- the harness
+render became a clean grey desktop -- but it also averages every glyph with its
+neighbouring 8 columns and the text turned into grey mush.
+
+**The rule that shipped**: flatten a cell only when the cell *repeats*.  In
+`plat_video_gfx_show_dirty()` (`src/uefi/efi_plat.c`) `row_smooth()` walks the
+row in `SMOOTH_CELL` = 8 steps; for each cell it sums the 8x2 tap block and
+compares cell `c` with cell `c+1` pixel by pixel over both scan lines.  Identical
+means "this is a dither fill" -> the whole cell becomes its own average tone.
+Anything else (text, icons, the pointer, a window border) is copied through
+untouched, so glyph edges stay exactly as the driver drew them.  Cost: 16 taps
+plus 16 comparisons per cell, recomputed once per source row pair.
+
+**Same rule on the host**, because the harness cannot otherwise see the switch:
+`gfx_write_ppm()` in `src/host/host_plat.c` applies the identical repeating-cell
+test when `UEFIDOS_SMOOTH=1` is set, so `UEFIDOS_GFX_DUMP` frames show what the
+panel will show.  Rendering the same runs both ways is how this round was
+judged:
+
+* `build/ad203.png` -- Windows 2.03, SMOOTH ON: desktop background and menu bar
+  flat and clean, file-list cells (which contain glyphs) left as drawn.
+* `build/s210.png` -- Windows 2.10, SMOOTH ON: the whole Executive is clean and
+  every file name is crisp; this is the best-looking 2.x picture so far.
+* `build/s101b.png` -- Windows 1.01, SMOOTH ON: unchanged (1.01 draws solid
+  fills, so no cell repeats and nothing is touched).
+
+**What this does not fix.**  2.03 still paints its window body as a dither,
+because the display driver that ends up running is a two-colour one: every
+planar store uses map mask `0Fh` with the same byte in all four planes, so the
+composite index can only be 0 or 15 and every "grey" has to be a pattern.  A
+16-colour EGA driver would not need the pattern at all.  That is the next thread
+(`DISPLAY.DRV` selection), not a smoothing problem.

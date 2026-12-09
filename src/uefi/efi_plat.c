@@ -1170,7 +1170,8 @@ int plat_boot_blockdev(blockdev *bd)
 
 /* ---- graphics modes ------------------------------------------------ */
 static EFI_GRAPHICS_OUTPUT *g_gop;
-static int g_gfx_smooth;           /* 2x2 box smoothing on upscale    */
+static int g_gfx_smooth;           /* 8x2 box smoothing on upscale    */
+static int g_sm_ready;             /* box sums of the current row pair */
 static UINT32 g_gfx_scale = 1;     /* horizontal integer upscale        */
 static UINTN g_gfx_vy_num = 1;    /* vertical scale = vy_num / vy_den  */
 static UINTN g_gfx_vy_den = 1;
@@ -1352,6 +1353,51 @@ static void gfx_pal_build(const u8 *dac, int bgr)
 void plat_gfx_smooth(int on) { g_gfx_smooth = on ? 1 : 0; }
 int  plat_gfx_smooth_get(void) { return g_gfx_smooth; }
 
+/* SMOOTH: Windows 1.x/2.x paint their greys as 8-pixel dither cells (measured
+ * in a 2.03 frame: rows run "#.#.#.#.###..######..######..", i.e. an 8-pixel
+ * cell that repeats).  A 2x2 box average is too small -- it turns a period-8
+ * pattern into a coarser one, which is the stripes that were still visible on
+ * real hardware -- but an unconditional 8-wide average also smears the glyphs.
+ * So flatten a cell only when the cell repeats: cell c and cell c+1 identical
+ * over both scan lines means "dither", and the whole cell becomes its own
+ * average tone; anything else (text, icons, real detail) is left pixel-sharp.
+ */
+#define SMOOTH_CELL 8
+#define SMOOTH_MAXW 1024
+static u32 g_sm_r[SMOOTH_MAXW], g_sm_g[SMOOTH_MAXW], g_sm_b[SMOOTH_MAXW];
+static u8  g_sm_ok[SMOOTH_MAXW];
+
+static void row_smooth(const u8 *row, const u8 *row2, int w, int n)
+{
+    int c, k, x;
+    if (n > SMOOTH_MAXW) n = SMOOTH_MAXW;
+    for (x = 0; x < n; x++) g_sm_ok[x] = 0;
+    for (c = 0; c + 2 * SMOOTH_CELL <= w; c += SMOOTH_CELL) {
+        u32 r = 0, g = 0, b = 0;
+        int same = 1;
+        for (k = 0; k < SMOOTH_CELL; k++) {
+            u32 a = gfx_pal[row[c + k]];
+            u32 d = gfx_pal[row2[c + k]];
+            u32 a2 = gfx_pal[row[c + SMOOTH_CELL + k]];
+            u32 d2 = gfx_pal[row2[c + SMOOTH_CELL + k]];
+            r += ((a >> 16) & 0xFFu) + ((d >> 16) & 0xFFu);
+            g += ((a >> 8) & 0xFFu) + ((d >> 8) & 0xFFu);
+            b += (a & 0xFFu) + (d & 0xFFu);
+            if (a2 != a || d2 != d) same = 0;
+        }
+        if (!same) continue;             /* content, not dither: keep it sharp */
+        r >>= 4;
+        g >>= 4;
+        b >>= 4;
+        for (k = 0; k < SMOOTH_CELL && c + k < n; k++) {
+            g_sm_r[c + k] = r;
+            g_sm_g[c + k] = g;
+            g_sm_b[c + k] = b;
+            g_sm_ok[c + k] = 1;
+        }
+    }
+}
+
 void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
                                const u8 *rows, const u16 *lo, const u16 *hi, int all)
 {
@@ -1370,6 +1416,7 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
     u8 *base = (u8 *)(UINTN)g_gop->Mode->FrameBufferBase;
     UINTN fbsize = (UINTN)g_gop->Mode->FrameBufferSize;
     gfx_pal_build(dac, bgr);        /* the program may have reprogrammed the DAC */
+    g_sm_ready = 0;
 
     for (int y = 0; y < h; y++) {
         int x0 = 0, x1 = w;
@@ -1407,23 +1454,16 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
             }
             u8 *dst = base + roff;
             const u8 *row2 = (y + 1 < h) ? (row + w) : row;
+            if (!rows || all) g_sm_ready = 0;   /* every row recomputed */
+            if (g_gfx_smooth && !g_sm_ready) {
+                int n = (x1 < w) ? x1 : w;
+                row_smooth(row, row2, w, n);
+                g_sm_ready = 1;
+            }
             for (int x = x0; x < x1; x++) {
                 u32 px = gfx_pal[row[x]];
-                if (g_gfx_smooth) {
-                    /* average the 2x2 source neighbourhood: a 50% dither
-                     * becomes a flat grey, exactly what the phosphor did */
-                    int xr = (x + 1 < w) ? 1 : 0;
-                    u32 a = gfx_pal[row[x]];
-                    u32 b = gfx_pal[row[x + xr]];
-                    u32 c = gfx_pal[row2[x]];
-                    u32 d = gfx_pal[row2[x + xr]];
-                    u32 r = (((a >> 16) & 0xFF) + ((b >> 16) & 0xFF) +
-                             ((c >> 16) & 0xFF) + ((d >> 16) & 0xFF)) >> 2;
-                    u32 g = (((a >> 8) & 0xFF) + ((b >> 8) & 0xFF) +
-                             ((c >> 8) & 0xFF) + ((d >> 8) & 0xFF)) >> 2;
-                    u32 bl = ((a & 0xFF) + (b & 0xFF) + (c & 0xFF) + (d & 0xFF)) >> 2;
-                    px = (r << 16) | (g << 8) | bl;
-                }
+                if (g_gfx_smooth && g_sm_ok[x])
+                    px = (g_sm_r[x] << 16) | (g_sm_g[x] << 8) | g_sm_b[x];
                 for (UINTN rx = 0; rx < sc; rx++) {
                     *(u32 *)(void *)dst = px;
                     dst += 4;
