@@ -99,6 +99,12 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
  * on; the default is off, so text stays pixel-sharp. */
 void plat_gfx_smooth(int on);
 int  plat_gfx_smooth_get(void);
+/* Tell the smoothing code about a rectangle of the next flush that must stay
+ * pixel-sharp.  The mouse pointer is drawn in paper colours, so an averaging
+ * rule turns the arrow into a faint blob (or erases it outright) -- this is
+ * how it survives SMOOTH.  One shot: the platform forgets it after the flush,
+ * so a caller that has nothing to protect passes a zero-sized rectangle. */
+void plat_gfx_keep_rect(int x, int y, int w, int h);
 void plat_video_text(void);
 
 /* 8x8 bitmap font (printable ASCII 0x20..0x7E) used by the INT 10h text

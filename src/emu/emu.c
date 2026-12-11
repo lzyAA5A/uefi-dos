@@ -2241,6 +2241,15 @@ void emu_video_flush(Emu *e)
             pointer_undo(fb);           /* remove the previous arrow */
             draw_pointer(e, fb, w, h, 1);
         }
+        /* The arrow is drawn in paper colours, so an averaging SMOOTH rule
+         * would blend it into the background -- on real hardware that is a
+         * pointer that is simply gone (2.10).  Declare its rectangle: the
+         * platform keeps those pixels sharp and forgets the rectangle after
+         * this flush. */
+        if (e->mouse_visible && e->mouse_show_count > 0)
+            plat_gfx_keep_rect(e->mouse_x, e->mouse_y, 12, 12);
+        else
+            plat_gfx_keep_rect(0, 0, 0, 0);
         plat_video_gfx_show_dirty(fb, w, h, e->dac, g_row_dirty, g_row_lo, g_row_hi, all);
         g_ptr_shown = ptr_now;
         g_ptr_x = e->mouse_x;

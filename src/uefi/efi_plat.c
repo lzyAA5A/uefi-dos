@@ -1407,49 +1407,41 @@ void plat_gfx_smooth(int on)
 }
 int  plat_gfx_smooth_get(void) { return g_gfx_smooth; }
 
-/* SMOOTH: Windows 1.x/2.x paint their greys as 8-pixel dither cells (measured
- * in a 2.03 frame: rows run "#.#.#.#.###..######..######..", i.e. an 8-pixel
- * cell that repeats).  A 2x2 box average is too small -- it turns a period-8
- * pattern into a coarser one, which is the stripes that were still visible on
- * real hardware -- but an unconditional 8-wide average also smears the glyphs.
- * So flatten a cell only when the cell repeats: cell c and cell c+1 identical
- * over both scan lines means "dither", and the whole cell becomes its own
- * average tone; anything else (text, icons, real detail) is left pixel-sharp.
+/* SMOOTH: Windows 1.x/2.x paint their greys as 8-pixel dither cells, because
+ * EGA has no grey (measured in a 2.03 frame: rows run
+ * "#.#.#.#.###..######..######..", i.e. an 8-pixel cell that repeats).  A 2x2
+ * box average is too small -- it turns a period-8 pattern into a coarser one,
+ * which is the stripes that were still visible on real hardware -- but an
+ * unconditional 8-wide average smears the glyphs.
+ *
+ * Which cells may be averaged is decided per frame type (see frame_paper):
+ * a frame with colour keeps its paper by COLOUR (glyphs are another colour),
+ * a two-colour frame has to keep its paper by TEXTURE (a dither is one 8-pixel
+ * mask the driver repeats all over the screen, a glyph stem is not).
+ * Both rules only fill the g_sm_* row cache; the pixel loop substitutes a pixel
+ * when g_sm_ok[x] is set.
  */
 #define SMOOTH_CELL 8
 #define SMOOTH_MAXW 1024
+#define SMOOTH_MAXPAT 4
 static u32 g_sm_r[SMOOTH_MAXW], g_sm_g[SMOOTH_MAXW], g_sm_b[SMOOTH_MAXW];
 static u8  g_sm_ok[SMOOTH_MAXW];
 
-static void row_smooth_cell(const u8 *row, const u8 *row2, int w, int n)
+/* The pointer is drawn in paper colours (white on black), so any paper rule
+ * averages it into the background -- that is what made the arrow vanish in
+ * 2.03 and 2.10.  The emulator declares the rectangle it just put the arrow in
+ * and the next flush leaves that rectangle pixel-sharp, once. */
+static int g_sm_keep_on;
+static int g_sm_keep_x0, g_sm_keep_y0, g_sm_keep_x1, g_sm_keep_y1;
+
+void plat_gfx_keep_rect(int x, int y, int w, int h)
 {
-    int c, k, x;
-    if (n > SMOOTH_MAXW) n = SMOOTH_MAXW;
-    for (x = 0; x < n; x++) g_sm_ok[x] = 0;
-    for (c = 0; c + 2 * SMOOTH_CELL <= w; c += SMOOTH_CELL) {
-        u32 r = 0, g = 0, b = 0;
-        int same = 1;
-        for (k = 0; k < SMOOTH_CELL; k++) {
-            u32 a = gfx_pal[row[c + k]];
-            u32 d = gfx_pal[row2[c + k]];
-            u32 a2 = gfx_pal[row[c + SMOOTH_CELL + k]];
-            u32 d2 = gfx_pal[row2[c + SMOOTH_CELL + k]];
-            r += ((a >> 16) & 0xFFu) + ((d >> 16) & 0xFFu);
-            g += ((a >> 8) & 0xFFu) + ((d >> 8) & 0xFFu);
-            b += (a & 0xFFu) + (d & 0xFFu);
-            if (a2 != a || d2 != d) same = 0;
-        }
-        if (!same) continue;             /* content, not dither: keep it sharp */
-        r >>= 4;
-        g >>= 4;
-        b >>= 4;
-        for (k = 0; k < SMOOTH_CELL && c + k < n; k++) {
-            g_sm_r[c + k] = r;
-            g_sm_g[c + k] = g;
-            g_sm_b[c + k] = b;
-            g_sm_ok[c + k] = 1;
-        }
-    }
+    if (w <= 0 || h <= 0) { g_sm_keep_on = 0; return; }
+    g_sm_keep_on = 1;
+    g_sm_keep_x0 = x < 0 ? 0 : x;
+    g_sm_keep_y0 = y < 0 ? 0 : y;
+    g_sm_keep_x1 = x + w;
+    g_sm_keep_y1 = y + h;
 }
 
 /* The second, stronger rule, for a frame that carries colour.
@@ -1462,13 +1454,92 @@ static void row_smooth_cell(const u8 *row, const u8 *row2, int w, int n)
  * to the same RGB, and an index histogram then flattens only half the dither),
  * and a cell drawn entirely in paper colours is a dither fill whose average is
  * the grey a CRT showed.  Pixels of any other colour are content and keep
- * their own colour, so no glyph pixel is ever lost.  Windows 1.01/1.04 use
- * their whole desktop in two colours; those frames keep the repeating-cell
- * rule, and 1.01's solid fills are untouched by it.
+ * their own colour, so no glyph pixel is ever lost.
+ *
+ * Windows 2.10 and 1.01 use their whole desktop in TWO colours, so colour
+ * cannot separate ink from paper there.  Texture can: a dither is one 8-pixel
+ * mask the driver repeats over thousands of cells (measured in a 2.10 desktop:
+ * mask 0xEF covers 17539 of 28000 cells, its other-row partner 0x9E another
+ * 4139), while a glyph stem, a reverse-video menu highlight or the mouse
+ * pointer produces a mask the frame uses nowhere else.  So a two-colour frame
+ * flattens only cells whose mask is one of its OWN recurring masks -- which is
+ * what keeps the text, the menu highlights (invisible highlights looked like
+ * "the keys do nothing") and the pointer intact.
  */
 static int g_sm_ncol;              /* distinct colours in the frame      */
 static u32 g_sm_paper[2];          /* the paper pair, as 0xRRGGBB        */
 static u32 g_sm_flat;              /* their weighted average, 0xRRGGBB   */
+static u8  g_sm_pat[SMOOTH_MAXPAT];/* recurring paper masks, 2-colour    */
+static int g_sm_npat;
+
+/* Count the frame's 8-pixel paper masks and keep the recurring ones. */
+static void frame_texture(const u8 *fb, int w, int h)
+{
+    static u16 key[512], num[512];
+    int nkey = 0, cells, cpr = w / SMOOTH_CELL, x, y, p;
+    g_sm_npat = 0;
+    if (cpr <= 0) return;
+    cells = cpr * h;
+    if (!cells) return;
+    for (y = 0; y < h; y++) {
+        const u8 *row = fb + (UINTN)y * (UINTN)w;
+        for (x = 0; x + SMOOTH_CELL <= w; x += SMOOTH_CELL) {
+            int mask = 0, k;
+            for (k = 0; k < SMOOTH_CELL; k++) {
+                u32 v = gfx_pal[row[x + k]] & 0xFFFFFFu;
+                if (v == g_sm_paper[0]) mask |= 1 << k;
+                else if (v != g_sm_paper[1]) { mask = -1; break; }
+            }
+            if (mask < 0) continue;                  /* content cell */
+            for (p = 0; p < nkey; p++) if (key[p] == (u16)mask) break;
+            if (p == nkey) {
+                if (nkey >= 512) continue;
+                key[nkey] = (u16)mask;
+                num[nkey] = 0;
+                nkey++;
+            }
+            num[p]++;
+        }
+    }
+    for (p = 0; p < SMOOTH_MAXPAT; p++) {
+        int best = -1, j;
+        for (j = 0; j < nkey; j++) {
+            int m = (int)key[j];
+            if ((int)num[j] < cells / 20) continue;  /* under 5% of the frame */
+            if (m == 0 || m == 0xFF) continue;       /* solid cell, not a dither */
+            if (best < 0 || num[j] > num[best]) best = j;
+        }
+        if (best < 0) break;
+        g_sm_pat[g_sm_npat++] = (u8)key[best];
+        num[best] = 0;                               /* take each mask once */
+    }
+}
+
+/* Flatten the cells whose mask is one of the frame's own dither masks. */
+static void row_smooth_tex(const u8 *row, int w, int n)
+{
+    int c, k, x, p;
+    if (n > SMOOTH_MAXW) n = SMOOTH_MAXW;
+    for (x = 0; x < n; x++) g_sm_ok[x] = 0;
+    if (!g_sm_npat || w < SMOOTH_CELL) return;
+    for (c = 0; c + SMOOTH_CELL <= w; c += SMOOTH_CELL) {
+        int mask = 0;
+        for (k = 0; k < SMOOTH_CELL; k++) {
+            u32 v = gfx_pal[row[c + k]] & 0xFFFFFFu;
+            if (v == g_sm_paper[0]) mask |= 1 << k;
+            else if (v != g_sm_paper[1]) { mask = -1; break; }
+        }
+        if (mask < 0) continue;
+        for (p = 0; p < g_sm_npat; p++) if ((int)g_sm_pat[p] == mask) break;
+        if (p == g_sm_npat) continue;                /* text, highlight, pointer */
+        for (k = 0; k < SMOOTH_CELL && c + k < n; k++) {
+            g_sm_r[c + k] = (g_sm_flat >> 16) & 0xFFu;
+            g_sm_g[c + k] = (g_sm_flat >> 8) & 0xFFu;
+            g_sm_b[c + k] = g_sm_flat & 0xFFu;
+            g_sm_ok[c + k] = 1;
+        }
+    }
+}
 
 static void frame_paper(const u8 *fb, int w, int h)
 {
@@ -1476,6 +1547,7 @@ static void frame_paper(const u8 *fb, int w, int h)
     int ncol = 0, i, j;
     g_sm_flat = 0;
     g_sm_paper[0] = g_sm_paper[1] = 0;
+    g_sm_npat = 0;
     for (i = 0; i < w * h; i++) {
         u32 c = gfx_pal[fb[i]] & 0xFFFFFFu;
         for (j = 0; j < ncol; j++) if (col[j] == c) break;
@@ -1488,7 +1560,7 @@ static void frame_paper(const u8 *fb, int w, int h)
         cnt[j]++;
     }
     g_sm_ncol = ncol;
-    if (ncol < 3) return;                     /* two-colour desktop */
+    if (ncol < 2) return;                     /* nothing to average */
     {
         int t1 = -1, t2 = -1;
         for (j = 0; j < ncol; j++) {
@@ -1506,6 +1578,7 @@ static void frame_paper(const u8 *fb, int w, int h)
                       |  (((col[t1] & 0xFFu) * cnt[t1] + (col[t2] & 0xFFu) * cnt[t2]) / tot);
         }
     }
+    if (ncol == 2) frame_texture(fb, w, h);
 }
 
 static int is_paper_px(u8 idx)
@@ -1601,7 +1674,6 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
                 continue;
             }
             u8 *dst = base + roff;
-            const u8 *row2 = (y + 1 < h) ? (row + w) : row;
             if (g_gfx_smooth) {
                 if (!g_sm_frame_ready) {          /* measure lazily, any frame */
                     frame_paper(fb, w, h);
@@ -1611,7 +1683,13 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
                 if (g_sm_row != y) {              /* this row, not the last one */
                     int n = (x1 < w) ? x1 : w;
                     if (g_sm_ncol > 2) row_smooth_paper(row, w, n);
-                    else row_smooth_cell(row, row2, w, n);
+                    else row_smooth_tex(row, w, n);
+                    if (g_sm_keep_on && y >= g_sm_keep_y0 && y < g_sm_keep_y1) {
+                        int kx0 = g_sm_keep_x0, kx1 = g_sm_keep_x1;
+                        if (kx0 < 0) kx0 = 0;
+                        if (kx1 > n) kx1 = n;
+                        for (int k = kx0; k < kx1; k++) g_sm_ok[k] = 0;
+                    }
                     g_sm_row = y;
                 }
             }
@@ -1626,6 +1704,7 @@ void plat_video_gfx_show_dirty(const u8 *fb, int w, int h, const u8 *dac,
             }
         }
     }
+    g_sm_keep_on = 0;       /* one shot: the next flush declares its own */
 }
 
 /* Whole frame: the mode-set path and anything that cannot describe its

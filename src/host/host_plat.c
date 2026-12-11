@@ -504,6 +504,20 @@ static int host_smooth_env(void)
     return on;
 }
 
+/* The emulator declares where it just drew the mouse arrow; the host mirror
+ * leaves that rectangle sharp exactly like the UEFI layer does, so a dumped
+ * frame shows what the panel would show. */
+static int h_keep_on, h_keep_x0, h_keep_y0, h_keep_x1, h_keep_y1;
+void plat_gfx_keep_rect(int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0) { h_keep_on = 0; return; }
+    h_keep_on = 1;
+    h_keep_x0 = x < 0 ? 0 : x;
+    h_keep_y0 = y < 0 ? 0 : y;
+    h_keep_x1 = x + w;
+    h_keep_y1 = y + h;
+}
+
 /* dump the 8bpp framebuffer as a P6 PPM (the tests convert it to PNG) */
 static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8 *dac)
 {
@@ -513,6 +527,10 @@ static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8
     int n = snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", w, h);
     fwrite(hdr, 1, (size_t)n, f);
     if (host_smooth_env()) {
+        /* one shot: take the keep rectangle and forget it */
+        int k_on = h_keep_on, kx0 = h_keep_x0, kx1 = h_keep_x1;
+        int ky0 = h_keep_y0, ky1 = h_keep_y1;
+        h_keep_on = 0;
         /* sliding 8-wide, 2-tall box over the expanded frame */
         static unsigned char *rgb;
         static int cap;
@@ -551,7 +569,7 @@ static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8
                 if (t1 < 0 || cnt[j] > cnt[t1]) { t2 = t1; t1 = j; }
                 else if (t2 < 0 || cnt[j] > cnt[t2]) t2 = j;
             }
-            if (ncol > 2 && t1 >= 0 && t2 >= 0) {
+            if (ncol >= 2 && t1 >= 0 && t2 >= 0) {
                 u32 tot = cnt[t1] + cnt[t2];
                 p1 = col[t1];
                 p2 = col[t2];
@@ -581,6 +599,7 @@ static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8
                     int cov = 0;
                     for (int c = 0; c + 8 <= w; c += 8) {
                         int a = 0, b = 0, k;
+                        int keepc = k_on && y >= ky0 && y < ky1 && c < kx1 && c + 8 > kx0;
                         cov = c + 8;
                         for (k = 0; k < 8; k++) {
                             const unsigned char *p0 = r0 + (size_t)(c + k) * 3;
@@ -592,7 +611,7 @@ static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8
                             const unsigned char *p0 = r0 + (size_t)(c + k) * 3;
                             unsigned char *q = o + (size_t)(c + k) * 3;
                             u32 c0 = ((u32)p0[0] << 16) | ((u32)p0[1] << 8) | p0[2];
-                            if (a && b && (c0 == p1 || c0 == p2)) {
+                            if (a && b && !keepc && (c0 == p1 || c0 == p2)) {
                                 q[0] = (unsigned char)((flat >> 16) & 0xFF);
                                 q[1] = (unsigned char)((flat >> 8) & 0xFF);
                                 q[2] = (unsigned char)(flat & 0xFF);
@@ -610,44 +629,83 @@ static void gfx_write_ppm(const char *path, const u8 *fb, int w, int h, const u8
                 fclose(f);
                 return;
             }
-        }
-        for (int y = 0; y < h; y++) {
-            const unsigned char *r0 = rgb + (size_t)y * w * 3;
-            const unsigned char *r1 = rgb + (size_t)((y + 1 < h) ? y + 1 : y) * w * 3;
-            /* One tone per repeating 8-pixel dither cell; everything else is
-             * copied through untouched, so glyphs keep their edges. */
-            int cov = 0;
-            for (int c = 0; c + 16 <= w; c += 8) {
-                cov = c + 8;
-                unsigned ar = 0, ag = 0, ab = 0;
-                int same = 1;
-                for (int k = 0; k < 8; k++) {
-                    const unsigned char *p0 = r0 + (size_t)(c + k) * 3;
-                    const unsigned char *p1 = r1 + (size_t)(c + k) * 3;
-                    const unsigned char *q0 = r0 + (size_t)(c + 8 + k) * 3;
-                    const unsigned char *q1 = r1 + (size_t)(c + 8 + k) * 3;
-                    ar += p0[0] + p1[0];
-                    ag += p0[1] + p1[1];
-                    ab += p0[2] + p1[2];
-                    if (q0[0] != p0[0] || q0[1] != p0[1] || q0[2] != p0[2] ||
-                        q1[0] != p1[0] || q1[1] != p1[1] || q1[2] != p1[2]) same = 0;
-                }
-                if (!same) {
-                    for (int k = 0; k < 8; k++) fwrite(r0 + (size_t)(c + k) * 3, 1, 3, f);
-                    continue;
-                }
-                {
-                    u8 px[3];
-                    px[0] = (u8)(ar >> 4);
-                    px[1] = (u8)(ag >> 4);
-                    px[2] = (u8)(ab >> 4);
-                    for (int k = 0; k < 8; k++) fwrite(px, 1, 3, f);
+            /* Two-colour frame (2.10, 1.01): ink and paper are the same two
+             * colours, so only TEXTURE separates them.  Count the frame's
+             * 8-pixel paper masks and keep the ones the driver repeats -- its
+             * dither.  A glyph stem, a reverse-video menu highlight or the
+             * mouse pointer produce a mask used nowhere else and stay sharp,
+             * which is what stops SMOOTH from eating the text, the highlights
+             * and the cursor. */
+            u16 key[512];
+            int num[512];
+            int nkey = 0, nk = 0, p;
+            u8 keep[4];
+            int cpr = w / 8, cells = cpr * h;
+            u8 fpx[3];
+            fpx[0] = (u8)((flat >> 16) & 0xFF);
+            fpx[1] = (u8)((flat >> 8) & 0xFF);
+            fpx[2] = (u8)(flat & 0xFF);
+            for (int y = 0; y < h; y++) {
+                const unsigned char *r0 = rgb + (size_t)y * w * 3;
+                for (int c = 0; c + 8 <= w; c += 8) {
+                    int mask = 0, bad = 0;
+                    for (int k = 0; k < 8; k++) {
+                        const unsigned char *q = r0 + (size_t)(c + k) * 3;
+                        u32 v = ((u32)q[0] << 16) | ((u32)q[1] << 8) | q[2];
+                        if (v == p1) mask |= 1 << k;
+                        else if (v != p2) { bad = 1; break; }
+                    }
+                    if (bad) continue;
+                    for (p = 0; p < nkey; p++) if (key[p] == (u16)mask) break;
+                    if (p == nkey) {
+                        if (nkey >= 512) continue;
+                        key[nkey] = (u16)mask;
+                        num[nkey] = 0;
+                        nkey++;
+                    }
+                    num[p]++;
                 }
             }
-            for (int x = cov; x < w; x++) fwrite(r0 + (size_t)x * 3, 1, 3, f);
+            for (p = 0; p < 4; p++) {
+                int best = -1;
+                for (int j = 0; j < nkey; j++) {
+                    int m = (int)key[j];
+                    if (num[j] < (cells ? cells / 20 : 1)) continue;
+                    if (m == 0 || m == 0xFF) continue;
+                    if (best < 0 || num[j] > num[best]) best = j;
+                }
+                if (best < 0) break;
+                keep[nk++] = (u8)key[best];
+                num[best] = 0;
+            }
+            for (int y = 0; y < h; y++) {
+                const unsigned char *r0 = rgb + (size_t)y * w * 3;
+                int cov = 0;
+                int keeprow = k_on && y >= ky0 && y < ky1;
+                for (int c = 0; c + 8 <= w; c += 8) {
+                    int mask = 0, bad = 0, hit = 0;
+                    cov = c + 8;
+                    for (int k = 0; k < 8; k++) {
+                        const unsigned char *q = r0 + (size_t)(c + k) * 3;
+                        u32 v = ((u32)q[0] << 16) | ((u32)q[1] << 8) | q[2];
+                        if (v == p1) mask |= 1 << k;
+                        else if (v != p2) { bad = 1; break; }
+                    }
+                    if (!bad) {
+                        for (int j = 0; j < nk; j++) if ((int)keep[j] == mask) hit = 1;
+                    }
+                    if (hit && keeprow && c < kx1 && c + 8 > kx0) hit = 0;
+                    if (!hit) {
+                        for (int k = 0; k < 8; k++) fwrite(r0 + (size_t)(c + k) * 3, 1, 3, f);
+                        continue;
+                    }
+                    for (int k = 0; k < 8; k++) fwrite(fpx, 1, 3, f);
+                }
+                for (int x = cov; x < w; x++) fwrite(r0 + (size_t)x * 3, 1, 3, f);
+            }
+            fclose(f);
+            return;
         }
-        fclose(f);
-        return;
     }
     for (int i = 0; i < w * h; i++) {
         u8 idx = fb[i];

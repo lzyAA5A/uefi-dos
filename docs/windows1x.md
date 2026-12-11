@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.16.7).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.16.8).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7754,3 +7754,59 @@ hardware that repaints incrementally -- which is all of it.
 
 itest: 96 passed / 0 failed.  `BOOTX64.EFI` 298,531 B, `BOOTIA32.EFI`
 290,946 B (clean build, no warnings).
+
+## Round 77 -- SMOOTH stops eating the pointer: dither by texture, not by colour (1.16.8)
+
+Following "在win210中鼠标都没了，按键似乎没有任何反应，smoot on的合并太狠了，
+界面还是有问题".
+
+The 1.16.6 colour rule decides what "paper" is from the frame's two most
+frequent colours and then averages every pixel of those colours inside a cell
+that holds both.  Windows 2.10's Executive is a **two-colour** frame -- white
+text on a black background whose "grey" is a one-pixel vertical stripe dither --
+so a glyph's ink and the paper under it are literally the same two colours: the
+rule flattened the text, it flattened a reverse-video menu highlight (which is
+why keys looked dead -- the popup was averaged into the desktop), and it
+flattened the 12x12 arrow, which is drawn white-on-black.  The pointer had not
+moved off the screen; it had been averaged into the background.
+
+**Colour cannot separate ink from paper in a two-colour frame.  Texture can.**
+Measured on a real 2.10 desktop frame (640x350 = 28000 cells): the 8-pixel paper
+mask `0xEF` (`####.####`) is used by 17,539 cells and its other-row partner
+`0x9E` by another 4,139 -- that is the dither -- while a glyph stem, a highlight
+block and the arrow each produce a mask the frame uses nowhere else.  So the two
+frame types now split honestly:
+
+* **More than two colours** (2.03): keep the 1.16.6 rule.  The paper is a colour
+  pair, ink is a third colour, content is never touched.
+* **Exactly two colours** (2.10, 1.01): flatten only cells whose mask is one of
+  the frame's OWN recurring masks -- at least 5% of all cells, at most four
+  masks, never a solid cell.  Text, highlights and the arrow stay pixel-sharp
+  while the dither becomes one flat tone.  A minority phase of the dither under
+  5% stays striped; measured on 2.10 that leaves the menu bar and the window
+  border, with 77% of the frame flat.
+
+`frame_paper()` also had to stop returning early for a two-colour frame: the
+paper pair and its flat tone are now derived for any frame with two or more
+colours, and `frame_texture()` builds the mask histogram when it counts exactly
+two.
+
+**The pointer is protected by contract, not by luck.**  `plat_gfx_keep_rect()`
+(`src/plat.h`) lets the emulator declare the rectangle it has just drawn the
+arrow in; the platform clears the smooth cache over it for the next flush and
+forgets it afterwards (one shot, so a stale rectangle cannot keep sharp
+something that has moved on).  `emu_video_flush()` calls it with the 12x12 arrow
+rectangle, or an empty one when the pointer is hidden, so no future rule --
+whatever it decides paper is -- can erase the cursor again.  This matters for
+2.03 too: its arrow is white-on-black, i.e. paper colours, and the colour rule
+was averaging it away there as well.  The host mirror applies the same rectangle
+so a `UEFIDOS_GFX_DUMP` frame shows the arrow a panel would show.
+
+Verified on the host (`UEFIDOS_SMOOTH=1` mirrors both rules): the 2.10 desktop
+renders as crisp white text on flat dark grey with the dither gone, 2.03 keeps
+flat grey paper with its orange list, and 1.01 stays two-colour, byte-identical
+to a raw dump, arrow visible.
+
+itest: 96 passed / 0 failed.
+
+`BOOTX64.EFI` 300,359 B, `BOOTIA32.EFI` 291,767 B (clean build, no warnings).
