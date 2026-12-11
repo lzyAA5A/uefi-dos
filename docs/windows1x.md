@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.16.8).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.16.9).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7810,3 +7810,66 @@ to a raw dump, arrow visible.
 itest: 96 passed / 0 failed.
 
 `BOOTX64.EFI` 300,359 B, `BOOTIA32.EFI` 291,767 B (clean build, no warnings).
+
+## Round 78 -- Windows 2.10 is a BUS-MOUSE guest, and its driver walks away (1.16.9)
+
+Following "鼠标指针没看见on和off都一样" -- the pointer is missing in
+Windows 2.10 with SMOOTH **on and off**, so smoothing was never the cause (it
+was 1.16.6's rule that ate the arrow, and 1.16.8 stopped that).
+
+**Measured, with the two new traces.** `UEFIDOS_TRACE_MOUSE=1` now also reports
+every callback the emulated driver delivers and the INT 0Dh vector at exit.
+Windows 2.10 makes exactly **two** INT 33h calls in a whole session -- `AX=0014`
+and then `AX=0000`, both from `9C89:0138` / `9C89:015F` with `ES:DX=9C89:01AF`
+-- and then never polls again. So its `MOUSE.DRV` is not an INT 33h client at
+all: it is the **Microsoft Bus Mouse (InPort)** driver, exactly as
+`SYSTEM.INI`'s `[boot.description] mouse.drv=Microsoft Mouse (Bus or Serial)`
+says. Disassembled, its init is:
+
+    23F <- 91h              ; config: mode set, card active
+    23D <- A5h              ; signature, read back and compared
+    23E <- 10h              ; control: select
+    call probe              ; file offset 0x87
+
+and the probe (offset 0x87) unmasks IRQ2-IRQ5 in the 8259 (`in 21h`, `or al,3Ch`),
+writes `23F<-91h` and `23E<-00h`, then reads `23E` in a tight loop for **three
+timer ticks** (`0040:006C` gates it), ORs the low nibbles together, and does
+
+    and bx,0x0F
+    cmp bl,8
+    ja  fail                ; > 8 => no card
+    mov cx, cs:[0x659 + 2*bx]
+
+with a nine-entry table behind it. Our card returns `0Fh` there (the latch
+1.04's driver depends on), the nibble lands on 15, and the driver retries the
+next base port and unloads -- **so Windows ends up with no mouse driver: no
+pointer, no clicks, and no INT 33h polling.** That is the whole 2.10 symptom.
+
+Forcing the nibble to `08h` (`UEFIDOS_CARD_STAT=08`) makes the probe pass and
+the driver really does hook IRQ5 (`ivt0D=1B23:0014`), but it then takes exactly
+**one** packet, unhooks and gives up -- so the card's data path is the next thing
+to get right, and `00h/02h/04h/09h/0Ch` all fail either way. That calibrated
+nibble stays available as a host-only hook; the shipped default is unchanged so
+1.01/1.04/2.03 keep the behaviour they were tuned on.
+
+**What 1.16.9 ships.** The pointer the user can actually see:
+
+* INT 33h function 00h (reset) no longer hides the emulator's arrow. A real
+  driver *displays* its pointer as part of the reset; a guest that only *probes*
+  the driver (2.10's MOUSE.DRV) must not switch ours off for good. Verified on a
+  real 2.10 desktop frame: the 12x12 arrow is back at 320,100.
+* Function 14h ("exchange user routines") now **keeps** the far routine the
+  client registers in `ES:DX`, and `mouse_inject()` calls it on events with
+  `AX`=event mask, `BX`=buttons, `CX`/`DX`=column/row. Measured: 181-206
+  deliveries in a 2.10 session (`cb=` in the trace). Delivery is skipped while
+  the guest sits in protected mode (counted as `cb_pe`) because a real-mode far
+  call cannot be pushed there.
+* Event bits now use the documented layout -- 0 = moved, 1/2 = left press and
+  release, 3/4 = right press and release, 5/6 = middle. The old code used
+  `2+2*b` / `3+2*b`, i.e. it told a driver "left **released**" where a driver
+  reads "left pressed".
+* The `MOUSE` shell command reports how often the guest touched INT 33h and
+  which function it asked for last, so a Windows session can be diagnosed from
+  the shell afterwards instead of guessing.
+
+itest 96 passed / 0 failed.

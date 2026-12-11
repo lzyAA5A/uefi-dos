@@ -33,8 +33,8 @@ static void mtrace(Emu *e)
     g_mtrace_n++;
     if (g_mtrace_n <= 400 || (g_mtrace_n % 200) == 0) {
         fprintf(g_mtrace,
-                "%7lu INT33 AX=%04X BX=%04X CX=%04X DX=%04X at %04X:%04X\n",
-                g_mtrace_n, e->ax, e->bx, e->cx, e->dx, e->cs, e->ip);
+                "%7lu INT33 AX=%04X BX=%04X CX=%04X DX=%04X ES=%04X at %04X:%04X\n",
+                g_mtrace_n, e->ax, e->bx, e->cx, e->dx, e->es, e->cs, e->ip);
         fflush(g_mtrace);
     }
 }
@@ -44,9 +44,19 @@ static void mtrace(Emu *e)
 
 static void set_ax(Emu *e, u16 v) { e->ax = v; }
 
+/* Cumulative guest usage of the driver.  Deliberately not per-instance: the
+ * shell asks after a session may already have been restarted once. */
+static unsigned long g_i33_calls;
+static unsigned int  g_i33_last;
+
+unsigned long emu_int33_calls(void) { return g_i33_calls; }
+unsigned int  emu_int33_last_ax(void) { return g_i33_last; }
+
 void int33_handler(Emu *e)
 {
     u16 ax = e->ax;
+    g_i33_calls++;
+    g_i33_last = ax;
     mtrace(e);
     switch (ax) {
     case 0x0000: {                  /* reset driver and read status */
@@ -58,8 +68,14 @@ void int33_handler(Emu *e)
         e->mouse_pending_events = 0;
         e->mouse_dx = 0;
         e->mouse_dy = 0;
-        e->mouse_show_count = 0;
-        e->mouse_visible = 0;
+        /* A real driver DISPLAYS its pointer as part of the reset -- the guest
+         * only hides it again with function 02h.  This used to zero both
+         * counters, so a guest that merely *probes* the driver (Windows 2.10's
+         * MOUSE.DRV calls 14h then 00h and stops: it draws its own cursor or
+         * none at all) turned our arrow off for good, and 2.10 ended up with no
+         * pointer whatsoever -- with SMOOTH on or off. */
+        e->mouse_show_count = 1;
+        e->mouse_visible = 1;
         e->mouse_x = 320;
         e->mouse_y = 100;
         set_ax(e, emu_mouse_available() ? 0xFFFF : 0x0000);
@@ -140,6 +156,18 @@ void int33_handler(Emu *e)
         break;
     case 0x0013:                    /* light pen ratio */
         set_ax(e, 0x0000);
+        break;
+    case 0x0014:                    /* exchange user-defined event handlers */
+        /* The 8.x interface: ES:DX is a far routine the driver itself calls
+         * with AX = event mask, BX = buttons, CX/DX = cursor column/row.  The
+         * address has to be kept -- answering "supported" and then never
+         * calling is what left Windows 2.10's MOUSE.DRV waiting for events it
+         * would never get, because it polls nothing afterwards. */
+        e->mouse_user_off = e->dx;
+        e->mouse_user_seg = e->es;
+        e->mouse_user_mask = e->cx ? e->cx : 0x7F;
+        e->mouse_pending_events = 0;
+        set_ax(e, 0x0014);
         break;
     case 0x0015:                    /* state save size */
         e->bx = 0;

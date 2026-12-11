@@ -100,6 +100,12 @@ typedef struct Emu {
     int  mouse_cb_active;        /* inside the user callback right now */
     u16  mouse_cb_ip, mouse_cb_cs, mouse_cb_sp, mouse_cb_ss; /* return point */
     int  mouse_dx, mouse_dy;     /* motion accumulated since the last query */
+    /* INT 33h AX=0014h: the client hands us a far routine it wants called on
+     * every event (the 8.x "exchange user routines" interface).  Windows 2.10's
+     * MOUSE.DRV registers one here and then stops polling completely -- it
+     * expects to be called back, so the routine has to be kept and invoked. */
+    u16  mouse_user_off, mouse_user_seg;
+    u16  mouse_user_mask;        /* events the client asked for */
     int  irq_depth;              /* hardware interrupt currently executing */
 u32  irq_steps;              /* steps spent inside that handler (watchdog) */
     int  wrote_ss;               /* this instruction loaded SS: no IRQ yet (8086 rule) */
@@ -309,6 +315,10 @@ int  dpmi_install_check(Emu *e);
 void pm_patch_idt(Emu *e);    /* install service gates after LIDT */
 int  step_public(Emu *e);     /* execute one instruction (DPMI reflection) */
 const char *emu_current_program(void); /* DOS path of the running program */
+/* Guest INT 33h usage, for the shell's MOUSE diagnosis: a guest that never
+ * touched the driver cannot have a pointer, whatever the firmware reports. */
+unsigned long emu_int33_calls(void);
+unsigned int  emu_int33_last_ax(void);
 int  itest_run(const char *filter); /* emu/itest.c: instruction-level tests */
 int  ifuzz_run(int verbose);        /* emu/itest.c: brute-force opcode audit */
 extern int emu_unsupported_ops;     /* number of unsupported opcodes executed */

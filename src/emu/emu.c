@@ -1043,9 +1043,30 @@ u16 emu_in_port(Emu *e, u16 port)
          * read after the enable returns 0Eh (no interrupt pending) and
          * every read after that 0Fh (interrupt latched, which is what the
          * card reports once it has been touched).  Windows 1.04's driver
-         * needs exactly this change of value -- see the block above. */
+         * needs exactly this change of value -- see the block above.
+         *
+         * Windows 2.10's MOUSE.DRV probes the same register differently: it
+         * reads it in a tight loop across three timer ticks, ORs the low
+         * nibbles together and looks the result up in a nine-entry table
+         * (file offset 0x20b of MOUSE.DRV, cs:[0x659+2*n]); nibble 0..8 is a
+         * "card found", anything above gives up and the guest ends up with no
+         * mouse driver at all.  0Fh is the last value it refuses, which is why
+         * 2.10 keeps the pointer out of Windows' hands.  The real hardware's
+         * latch is therefore left as it is here (1.x depends on it) and the
+         * alternative nibble is reachable through UEFIDOS_CARD_STAT, a
+         * host-only calibration hook for that work. */
         u8 v = g_bus_read;
         g_bus_read = (u8)(g_bus_read | 0x0F);
+#ifdef UEFIDOS_HOST
+        {
+            static int ov = -2;
+            if (ov == -2) {
+                const char *s = getenv("UEFIDOS_CARD_STAT");
+                ov = s ? (int)strtol(s, 0, 16) : -1;
+            }
+            if (ov >= 0) v = (u8)((g_bus_read & 0xF0) | ((u8)ov & 0x0F));
+        }
+#endif
         bus_trace(e, "in ", 0x23E, v);
         return v;
     }
@@ -6354,6 +6375,9 @@ int emu_init(Emu *e)
     e->mouse_y = 100;
     e->mouse_show_count = 0;
     e->mouse_mask = 0;
+    e->mouse_user_off = 0;
+    e->mouse_user_seg = 0;
+    e->mouse_user_mask = 0;
     e->irq_last_tick_ms = 0;    /* step count of the last timer tick */
     e->bios_ticks = 0;
     g_halt_noted = 0;
@@ -7089,11 +7113,15 @@ void emu_mouse_pump(Emu *e)
         if (was == now) continue;
         g_input_seq++;
         if (now) {
+            /* Event bits in the layout every mouse driver documents:
+             * 0 = moved, 1/2 = left press/release, 3/4 = right press/release,
+             * 5/6 = middle.  The old code used 2+2*b / 3+2*b, i.e. it reported
+             * a left *release* where a driver reads a left press. */
             e->mouse_press[b]++;
-            e->mouse_pending_events |= 1 << (2 + 2 * b);
+            e->mouse_pending_events |= 1 << (1 + 2 * b);
         } else {
             e->mouse_release[b]++;
-            e->mouse_pending_events |= 1 << (3 + 2 * b);
+            e->mouse_pending_events |= 1 << (2 + 2 * b);
         }
         g_video_dirty = 1;
     }
@@ -7148,17 +7176,35 @@ void emu_mouse_pump(Emu *e)
     e->mouse_buttons = buttons;
 }
 
+/* Callback bookkeeping for the mouse diagnosis: how many events the emulated
+ * driver actually delivered to a client routine, and how many it had to hold
+ * back because the guest was in protected mode (a real-mode far call cannot be
+ * pushed there).  Printed once at session end with UEFIDOS_TRACE_MOUSE=1. */
+static unsigned long g_mouse_cb_delivered;
+static unsigned long g_mouse_cb_pe;
+
 /* The handler registered with INT 33h AX=000Ch is a far procedure that returns
  * with RETF.  A frame is pushed here and the instruction loop notices the exact
  * return (CS:IP:SS:SP all back where they were) to close the callback again. */
 static void mouse_inject(Emu *e)
 {
-    u16 mask = (u16)(e->mouse_pending_events & (e->mouse_mask ? e->mouse_mask : 0x7F));
+    /* Two ways a client can ask for a callback: AX=000Ch (documented event
+     * mask, stored in mouse_handler_*) and AX=0014h (8.x "exchange user
+     * routines", stored in mouse_user_*).  The 14h routine wins when present.
+     * A real-mode far call cannot be pushed while the guest sits in protected
+     * mode, so those events stay pending until it comes back to real mode. */
+    u16 hoff = e->mouse_user_off ? e->mouse_user_off : e->mouse_handler_off;
+    u16 hseg = e->mouse_user_off ? e->mouse_user_seg : e->mouse_handler_seg;
+    u16 hmask = e->mouse_user_off
+                    ? (e->mouse_user_mask ? e->mouse_user_mask : 0x7F)
+                    : (e->mouse_mask ? e->mouse_mask : 0x7F);
+    u16 mask = (u16)(e->mouse_pending_events & hmask);
     if (!mask) {
         e->mouse_pending_events = 0;
         return;
     }
-    if (!e->mouse_handler_off) {
+    if (!hoff || (e->cr0 & CR0_PE)) {
+        if (hoff && (e->cr0 & CR0_PE)) g_mouse_cb_pe++;
         e->mouse_pending_events = 0;
         return;
     }
@@ -7168,7 +7214,8 @@ static void mouse_inject(Emu *e)
     e->mouse_cb_ss = e->ss;
     push16(e, e->cs);                  /* RETF target */
     push16(e, (u16)e->eip);
-    set_cs_ip(e, e->mouse_handler_seg, e->mouse_handler_off);
+    set_cs_ip(e, hseg, hoff);
+    g_mouse_cb_delivered++;
     e->ax = mask;
     e->bx = (u16)e->mouse_buttons;
     e->cx = (u16)e->mouse_x;
@@ -7539,6 +7586,14 @@ int emu_run(Emu *e)
                     g_card_out[0], g_card_out[1], g_card_out[2], g_card_out[3],
                     g_card_irq, e->mouse_x, e->mouse_y, e->mouse_buttons,
                     e->mouse_show_count);
+        if (trace_mouse_env())
+            fprintf(stderr,
+                    " cb=%lu cb_pe=%lu user=%04X:%04X 0ch=%04X:%04X ivt0D=%04X:%04X ours0D=%d ctrl=%02X latch=%02X\n",
+                    g_mouse_cb_delivered, g_mouse_cb_pe,
+                    e->mouse_user_seg, e->mouse_user_off,
+                    e->mouse_handler_seg, e->mouse_handler_off,
+                    emu_rw(e, 0, 0x0D * 4 + 2), emu_rw(e, 0, 0x0D * 4),
+                    vector_is_ours(e, 0x0D), g_bus_ctrl, g_bus_read);
     }
 #endif
     g_dos.last_error = 0;

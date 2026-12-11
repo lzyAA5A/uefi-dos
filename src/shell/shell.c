@@ -978,6 +978,18 @@ static int cmd_mem8(const char *rest)
     return FAT_OK;
 }
 
+static void put_hex4(u16 v)
+{
+    static const char hexd[] = "0123456789ABCDEF";
+    char b[5];
+    b[0] = hexd[(v >> 12) & 0xF];
+    b[1] = hexd[(v >> 8) & 0xF];
+    b[2] = hexd[(v >> 4) & 0xF];
+    b[3] = hexd[v & 0xF];
+    b[4] = 0;
+    plat_puts(b);
+}
+
 static int cmd_mouse(const char *rest)
 {
     u64 t0, next;
@@ -1049,6 +1061,21 @@ static int cmd_mouse(const char *rest)
     plat_puts(" change(s)");
     if (btn_seen) plat_puts(", at least one press");
     plat_puts("\n");
+    /* Whether the guest ever talked to the emulated INT 33h driver.  A guest
+     * that polled it zero times cannot have a working pointer, however healthy
+     * the firmware side is; this line is what tells the two apart after a
+     * Windows session. */
+    {
+        unsigned long calls = emu_int33_calls();
+        plat_puts("mouse: guest INT 33h calls: ");
+        api_put_num((u16)(calls > 65535ul ? 65535ul : calls));
+        plat_puts(", last AX=");
+        put_hex4((u16)emu_int33_last_ax());
+        plat_puts("h\n");
+        if (!calls)
+            say("mouse: the guest never called INT 33h -- it either has no mouse"
+                " driver loaded or decided there is no mouse at all.");
+    }
     if (!btn_changes) {
         say("mouse: NO button event was ever reported by the firmware, so no");
         say("mouse: guest can see a click.  Press the left button while this");
