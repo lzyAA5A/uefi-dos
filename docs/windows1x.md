@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.24.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.24.1).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8171,3 +8171,66 @@ the harness wire (`UEFIDOS_WIRE=1`, `192.168.1.50/24`, `-> 192.168.1.1`), and
 9 ok with `--dns uefidos.test` (the resolve becomes an `[ok]` line);
 `NETPROBE` 6 ok; `NET16` 2 of 2; Windows 2.10 still reaches its desktop
 (51 frames of 672015 bytes), Windows 2.03 unchanged.
+
+## Round 87 -- the firmware NIC path, finally executed (1.24.1)
+
+Still not a Windows round, and this time the round is about a test that was
+lying to us by passing.
+
+1.20.0 shipped a bridge from the emulated card to the firmware's
+`EFI_SIMPLE_NETWORK`, and 1.21.0 gave that path a wire in the host harness.  The
+wire answered whatever was sent to it -- so it proved our frames were
+well-formed enough to be *echoed*, and proved nothing at all about whether the
+firmware would *accept* them.  QEMU 11.1 was already installed and ships an EDK2
+x86_64 build, so the same `BOOTX64.EFI` went into a disk image, an e1000 was
+attached, and the console came back over `-serial file:`.
+
+Privately, the first run looked fine: `medium: PHYSICAL WIRE -- link up`,
+`firmware NIC: stage 5: opened`, `MAC 52:54:00:12:34:56` (the emulated card's
+own address, read out of the firmware).  Then `NET` said
+
+```
+NET: wire state 2, last tx status 0x00000002
+NET: wire frames tx 0 rx 0, errors tx 1 rx 0
+```
+
+`2` is `EFI_INVALID_PARAMETER`, and the NIC was in state 2 (initialized).  Two
+things were wrong, and both are visible in EDK2's source rather than guessable:
+
+* `Transmit(This, HeaderSize = MediaHeaderSize, ...)` is not "the frame starts
+  with a media header".  A non-zero `HeaderSize` means *build the header for me*
+  and requires `DestAddr` and `Protocol`; with NULLs it is invalid and the buffer
+  is treated as payload only.  Building complete frames means `HeaderSize = 0`.
+* The receive filters asked for `UNICAST | MULTICAST | BROADCAST`.  EDK2 rejects
+  `MULTICAST` with an empty address list, which leaves
+  `Mode.ReceiveFilterSetting == 0`, and `Receive()` then answers
+  `EFI_DEVICE_ERROR` for ever.  `UNICAST | BROADCAST` is all this stack needs.
+
+A third one turned up immediately afterwards, and it is the one worth keeping:
+`net_dns()` waited 64 *polls*.  A poll is microseconds; a real resolver is tens
+of milliseconds.  Against the harness's canned answer that passed, and against
+the internet it printed "no A record came back" -- an opinion about our own
+patience.  It now waits on the BIOS tick and retransmits once a second.
+
+After the three fixes, on genuine firmware:
+
+```
+NETBOOT: 8 ok, 0 failed
+       address 10.0.2.15  mask 255.255.255.0  router 10.0.2.2  dns 10.0.2.3
+       echo reply #1 in 1 poll(s), 64 bytes on the wire
+NETBOOT: 9 ok, 0 failed
+       DNS: www.example.com -> 172.66.147.243
+NET: wire frames tx 12 rx 12, errors tx 0 rx 0
+```
+
+`NET` also grew the diagnostics that made this a one-hour investigation instead
+of a guessing game: `wire state`, `last tx status`, `last rx status`,
+`hdr/maxpkt/iftype/hwaddr`, `filters mask` and `filters status`.  The rule this
+round produced: when a device refuses, print the firmware's own reason
+(structured `EFI_STATUS`), not a count of refusals.
+
+Verification for this document: `--itest` 96 passed / 0 failed; `NETBOOT` 8 ok on
+the in-emulator LAN and 8 ok on the harness wire, 9 ok with `--dns` on both;
+`NETBOOT` 8 ok and 9 ok (`DNS: www.example.com -> 172.66.147.243`) under QEMU +
+EDK2 with an e1000; `NETPROBE` 6 ok; `NET16` 2 of 2; Windows 2.10 still reaches
+its desktop (51 frames of 672015 bytes).

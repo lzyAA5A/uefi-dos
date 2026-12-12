@@ -2010,6 +2010,12 @@ static u32      g_snp_init_status;     /* EFI_STATUS from Initialize() */
 static int      g_snp_hdr = 14;        /* Mode->MediaHeaderSize */
 static u8       g_snp_mac[6];
 static unsigned long g_snp_tx, g_snp_rx, g_snp_tx_err, g_snp_rx_err;
+/* The status of the last Transmit()/Receive() call, kept so that "the wire is
+ * not sending" can be answered with the firmware's own reason instead of a
+ * count of failures.  Reported by `NET` (plat_net_status(2)/(3)). */
+static u32      g_snp_last_tx_status;
+static u32      g_snp_last_rx_status;
+static u32      g_snp_filter_status;   /* EFI_STATUS from ReceiveFilters() */
 
 static u8 g_snp_tx_buf[1600] __attribute__((aligned(64)));
 static u8 g_snp_rx_buf[1600] __attribute__((aligned(64)));
@@ -2049,12 +2055,26 @@ static int snp_open(void)
     snp_mac_copy(g_snp_mac, &sn->Mode->CurrentAddress, 6);
     g_snp_hdr = (int)sn->Mode->MediaHeaderSize;
     if (g_snp_hdr <= 0 || g_snp_hdr > 32) g_snp_hdr = 14;
-    if (sn->ReceiveFilters)
-        sn->ReceiveFilters(sn,
-                           EFI_SIMPLE_NETWORK_RECEIVE_UNICAST |
-                           EFI_SIMPLE_NETWORK_RECEIVE_MULTICAST |
-                           EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST,
-                           0, 1, 0, 0);
+    /* Enable the filters this stack actually needs: broadcast (DHCP, ARP) and
+     * unicast (replies).  MULTICAST is deliberately NOT requested even though
+     * it looks harmless: EDK2's SnpUndi32ReceiveFilters answers
+     * EFI_INVALID_PARAMETER when MULTICAST is enabled with an empty multicast
+     * list, and a filter setting of 0 then makes every Receive() return
+     * EFI_DEVICE_ERROR.  Two silent failures from one wrong bit -- so the
+     * second attempt asks for all-multicast, which needs no address list. */
+    if (sn->ReceiveFilters) {
+        EFI_STATUS fs = sn->ReceiveFilters(sn,
+                                           EFI_SIMPLE_NETWORK_RECEIVE_UNICAST |
+                                           EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST,
+                                           0, 0, 0, 0);
+        if (EFI_ERROR(fs))
+            fs = sn->ReceiveFilters(sn,
+                                    EFI_SIMPLE_NETWORK_RECEIVE_UNICAST |
+                                    EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST |
+                                    EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS_MULTICAST,
+                                    0, 0, 0, 0);
+        g_snp_filter_status = (u32)(fs & 0xFFFFFFFFu);
+    }
     g_snp = sn;
     g_snp_tried = 1;
     g_snp_stage = 5;
@@ -2077,7 +2097,35 @@ int plat_net_stage(void)
 u32 plat_net_status(int which)
 {
     snp_open();
+    if (which == 2) return g_snp_last_tx_status;
+    if (which == 3) return g_snp_last_rx_status;
     return which ? g_snp_init_status : g_snp_start_status;
+}
+
+/* Mode->State: 0 stopped, 1 started, 2 initialized, 3 ...?  A NIC that opened
+ * happily and then refuses to transmit is usually not in state 2. */
+int plat_net_state(void)
+{
+    if (!snp_open() || !g_snp->Mode) return -1;
+    return (int)g_snp->Mode->State;
+}
+
+/* The parameters Transmit() validates against.  A driver that answers
+ * EFI_INVALID_PARAMETER is telling us one of these does not match what we sent. */
+u32 plat_net_mode(int which)
+{
+    if (!snp_open() || !g_snp->Mode) return 0;
+    switch (which) {
+    case 0: return (u32)g_snp->Mode->MediaHeaderSize;
+    case 1: return (u32)g_snp->Mode->MaxPacketSize;
+    case 2: return (u32)g_snp->Mode->IfType;
+    case 3: return (u32)g_snp->Mode->ReceiveFilterSetting;
+    case 4: return (u32)g_snp->Mode->State;
+    case 5: return (u32)g_snp->Mode->HwAddressSize;
+    case 6: return g_snp_filter_status;
+    case 7: return (u32)g_snp->Mode->ReceiveFilterMask;
+    default: return 0;
+    }
 }
 
 int plat_net_mac(u8 *mac6)
@@ -2111,8 +2159,18 @@ int plat_net_send(const void *frame, int len)
     }
     for (int i = 0; i < len; i++)
         g_snp_tx_buf[i] = ((const u8 *)frame)[i];
-    EFI_STATUS s = g_snp->Transmit(g_snp, (UINTN)g_snp_hdr, (UINTN)len,
+    /* HeaderSize must be 0.  A non-zero HeaderSize does not mean "the frame
+     * starts with a media header"; it means "please build the media header for
+     * me", and EDK2 then requires DestAddr and Protocol to be non-NULL and
+     * treats the buffer as payload only (SnpUndi32Transmit ->
+     * if (HeaderSize != 0) { if (... || DestAddr == 0 || Protocol == 0)
+     * return EFI_INVALID_PARAMETER; }).  We build complete frames, so we say
+     * so: HeaderSize 0, whole packet in the buffer.  Passing MediaHeaderSize
+     * here cost a real-hardware-only bug: Transmit() answered
+     * EFI_INVALID_PARAMETER on every frame while everything else looked fine. */
+    EFI_STATUS s = g_snp->Transmit(g_snp, 0, (UINTN)len,
                                    g_snp_tx_buf, 0, 0, 0);
+    g_snp_last_tx_status = (u32)(s & 0xFFFFFFFFu);
     if (EFI_ERROR(s)) {
         g_snp_tx_err++;
         return -1;
@@ -2127,6 +2185,7 @@ int plat_net_recv(void *buf, int max)
     UINTN hdr = (UINTN)g_snp_hdr;
     UINTN sz = (UINTN)(max < (int)sizeof g_snp_rx_buf ? max : (int)sizeof g_snp_rx_buf);
     EFI_STATUS s = g_snp->Receive(g_snp, &hdr, &sz, g_snp_rx_buf, 0, 0, 0);
+    g_snp_last_rx_status = (u32)(s & 0xFFFFFFFFu);
     if (s == EFI_NOT_READY) return 0;
     if (EFI_ERROR(s)) {
         g_snp_rx_err++;

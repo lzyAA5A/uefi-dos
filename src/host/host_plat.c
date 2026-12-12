@@ -1160,6 +1160,22 @@ static int h_wire_respond(const u8 *frame, int len)
 
 int plat_net_present(void) { return h_wire_env(); }
 int plat_net_link(void)    { return h_wire_env(); }
+int plat_net_state(void)   { return h_wire_env() ? 2 : -1; }
+u32 plat_net_mode(int which)
+{
+    if (!h_wire_env()) return 0;
+    switch (which) {
+    case 0: return 14;      /* MediaHeaderSize */
+    case 1: return 1514;    /* MaxPacketSize */
+    case 2: return 1;       /* IfType: ethernet */
+    case 3: return 3;
+    case 4: return 2;       /* initialized */
+    case 5: return 6;
+    case 6: return 0;       /* ReceiveFilters status: the synthetic wire has none */
+    case 7: return 7;       /* ReceiveFilterMask */
+    default: return 0;
+    }
+}
 int plat_net_mac(u8 *mac6)
 {
     if (!h_wire_env()) return 0;

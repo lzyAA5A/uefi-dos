@@ -481,6 +481,13 @@ pointer back to the question, so a parser that insists on reading labels sees
 function does `net_wr16(u, ni->sport++)` -- the port the reply will come back on
 is the value the send consumed, not the value after it.
 
+Its wait is measured in **BIOS ticks**, not in polls (1.24.1 changed this).  A
+poll is microseconds and a real resolver is tens of milliseconds, so a
+poll-bounded wait spends its entire budget before an answer could physically
+arrive: against the harness's canned reply it passes, against a real server it
+prints "no A record came back" -- a verdict about our own impatience.  The query
+is retried once per second until the budget (55 ticks, ~3 s) expires.
+
 ### The bug the two servers shared
 
 Both the virtual LAN and the harness wire built their reply by copying the
@@ -519,6 +526,114 @@ Without `--dns`, the line is information (`DNS: uefidos.test -> 192.168.1.1` on 
 harness, `-- no A record came back` on a real LAN, where that name does not
 exist).  A test that fails because it invented a name for somebody else's network
 would be a worse test than one that says nothing.
+
+## When the firmware says no: three bugs only real firmware could find (1.24.1)
+
+The harness wire from 1.21.0 answers whatever is sent to it, which is exactly
+why it could not find the bugs below: it never *validates*.  Running the same
+BOOTX64.EFI under QEMU + EDK2 with an e1000 -- a genuine `EFI_SIMPLE_NETWORK`
+driver, the same code a laptop runs -- turned three silent failures into
+`EFI_STATUS` values in about an hour.
+
+### 1. `Transmit()` with a non-zero `HeaderSize` means "build the header for me"
+
+`src/uefi/efi_plat.c` called
+
+```c
+g_snp->Transmit(g_snp, (UINTN)g_snp_hdr, (UINTN)len, g_snp_tx_buf, 0, 0, 0);
+```
+
+with `g_snp_hdr` = `Mode->MediaHeaderSize` = 14, thinking it was describing the
+frame we had already built.  EDK2's `SnpUndi32Transmit` reads it the other way
+round:
+
+```c
+if (HeaderSize != 0) {
+  if ((HeaderSize != Snp->Mode.MediaHeaderSize) || (DestAddr == 0) || (Protocol == 0)) {
+    Status = EFI_INVALID_PARAMETER;      /* <- every frame we sent */
+    goto ON_EXIT;
+  }
+  ...PxeFillHeader(...)                  /* and treats Buffer as payload only */
+}
+```
+
+Non-zero `HeaderSize` is a request: *fill in the media header, here is the
+destination and the ethertype*.  Since we build complete frames, the correct
+call is `HeaderSize = 0`.  The symptom was `errors tx 1` and
+`last tx status 0x00000002` next to `wire state 2` -- a NIC that was initialized,
+had the right MAC, and refused everything.
+
+### 2. `ReceiveFilters(MULTICAST)` with an empty list poisons every `Receive()`
+
+The open path asked for `UNICAST | MULTICAST | BROADCAST`:
+
+```c
+if (((Enable & EFI_SIMPLE_NETWORK_RECEIVE_MULTICAST) != 0) && (MCastFilterCnt == 0)) {
+  Status = EFI_INVALID_PARAMETER;        /* -> Mode.ReceiveFilterSetting stays 0 */
+}
+```
+
+and `SnpUndi32Receive` starts with
+
+```c
+if (Snp->Mode.ReceiveFilterSetting == 0) {
+  Status = EFI_DEVICE_ERROR;             /* -> every receive fails, for ever */
+}
+```
+
+One bit that "looks harmless" therefore produced two separate failures: the
+filter call was rejected, and then all reception returned `EFI_DEVICE_ERROR`
+while the counters said `rx 0`.  Asking only for `UNICAST | BROADCAST` (all this
+stack needs: DHCP and ARP are broadcast, replies are unicast) makes both go away;
+if even that is refused, the code retries with `PROMISCUOUS_MULTICAST`, which
+needs no address list.
+
+### 3. A poll-bounded wait is a wall-clock bug
+
+`net_dns()` used to wait `timeout_polls` = 64 `Receive()` calls -- microseconds.
+A real resolver takes tens of milliseconds, so the answer arrived after the loop
+had already given up.  It now waits on `net_ticks()` and retransmits once a
+second, like `net_dhcp()` does.  The general lesson is cheap to state and
+expensive to learn: **an I/O wait must be bounded by something that advances
+while the CPU spins**.  A poll counter only measures how fast we are at being
+impatient.
+
+### The verification that found them
+
+QEMU 11.1 ships an EDK2 x86_64 build split into `edk2-x86_64-code.fd` plus
+`edk2-i386-vars.fd` (they add up to exactly 4 MiB, and QEMU wants them as two
+`if=pflash` drives, the code one read-only):
+
+```
+qemu-system-x86_64 -machine q35 -m 1024 -display none -vga std \
+  -drive if=pflash,format=raw,readonly=on,file=vmcode.fd \
+  -drive if=pflash,format=raw,file=vmvars.fd \
+  -drive file=vmsnp.img,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=ide.0 \
+  -netdev user,id=n0 -device e1000,netdev=n0 \
+  -serial file:vmsnp.serial.txt -qmp tcp:127.0.0.1:5599,server,nowait
+```
+
+Two details make this usable without a screen: `-serial file:` captures the
+whole UEFI-DOS console as text (BdsDxe's own messages included), and QMP's
+`screendump` still works under `-display none` for the frames that matter.
+`NETBOOT.EXE` is put in the image's AUTOEXEC.BAT, so each boot is one unattended
+run.
+
+Results after the three fixes, on genuine firmware:
+
+```
+NET: wire mode: hdr 14 maxpkt 1500 iftype 1 state 2 hwaddr 6 filters mask 0x00000007 status 0x00000000
+NET: wire frames tx 12 rx 12, errors tx 0 rx 0
+NETBOOT: 8 ok, 0 failed                          (DHCP 10.0.2.15/24, ARP, ICMP)
+NETBOOT: 9 ok, 0 failed
+       DNS: www.example.com -> 172.66.147.243      (--dns through slirp to the real internet)
+```
+
+That is the whole hardware path -- SNP open, receive filters, station address,
+transmit, receive, DHCP, ARP, ICMP and DNS -- executing against a real driver.
+It is not a laptop with a cable in it, and the difference matters, but a fake
+peer that accepts everything can never catch "the driver rejected every frame",
+and this did.
 
 ## What is deliberately not done yet
 

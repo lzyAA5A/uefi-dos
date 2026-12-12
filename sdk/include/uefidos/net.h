@@ -466,7 +466,8 @@ static __attribute__((unused)) int net_udp_echo(net_if *ni, net_ip dst, unsigned
  *
  * Note there is no name that exists on every LAN, so NETBOOT resolves a name
  * only when it is told one (`--dns NAME`) and otherwise treats the answer as
- * information, not a verdict. */
+ * information, not a verdict.  The wait is measured in BIOS ticks (55 ms) and
+ * not in polls: see the comment on the retry loop. */
 static __attribute__((unused)) int net_dns_build(unsigned char *q, int id, const char *name,
                                                  int *qlen)
 {
@@ -540,7 +541,7 @@ static __attribute__((unused)) int net_dns_parse(const unsigned char *d, int len
 }
 
 static __attribute__((unused)) int net_dns(net_if *ni, net_ip server, const char *name,
-                                           net_ip *out, int timeout_polls)
+                                           net_ip *out, unsigned long max_ticks)
 {
     unsigned char q[264];
     net_frame f;
@@ -548,22 +549,38 @@ static __attribute__((unused)) int net_dns(net_if *ni, net_ip server, const char
     if (!ni || !name || !out) return -1;
     int id = (int)(ni->ident ^ (ni->seq << 8) ^ 0x5A5A);
     if (net_dns_build(q, id, name, &qlen) != 0) return -1;
+    if (!max_ticks) max_ticks = 55;                       /* ~3 s */
     unsigned short sport = ni->sport;                     /* net_udp_send uses it */
     if (net_udp_send(ni, server, 53, q, qlen) != 0) return -1;
-    for (int poll = 0; poll < timeout_polls; poll++) {
+
+    /* Wait on the BIOS tick, not on the poll counter.  A poll is microseconds
+     * and a real resolver is tens of milliseconds: a poll-bounded wait burns
+     * its whole budget before the answer could possibly arrive, which looks
+     * exactly like "no server" on hardware while passing against a canned
+     * reply.  One query is retried every second until the budget expires. */
+    unsigned long t0 = net_ticks();
+    unsigned long next_send = t0 + 18;
+    for (;;) {
         f.len = net_recv(f.data, NET_FRAME_MAX);
-        if (f.len < 42 || net_rd16(f.data + 12) != 0x0800) continue;
-        const unsigned char *ip = f.data + 14;
-        int ihl = (ip[0] & 0x0F) * 4;
-        if (ip[9] != 17) continue;
-        const unsigned char *u = ip + ihl;
-        if (net_rd16(u) != 53) continue;                  /* from the server */
-        if (net_rd16(u + 2) != sport) continue;            /* to us */
-        int pay = (int)net_rd16(u + 4) - 8;
-        if (pay <= 0 || pay > 512) continue;
-        if (net_dns_parse(u + 8, pay, id, out) == 0) return 0;
+        if (f.len >= 42 && net_rd16(f.data + 12) == 0x0800) {
+            const unsigned char *ip = f.data + 14;
+            int ihl = (ip[0] & 0x0F) * 4;
+            if (ip[9] == 17) {
+                const unsigned char *u = ip + ihl;
+                if (net_rd16(u) == 53 && net_rd16(u + 2) == sport) {
+                    int pay = (int)net_rd16(u + 4) - 8;
+                    if (pay > 0 && pay <= 512 && net_dns_parse(u + 8, pay, id, out) == 0)
+                        return 0;
+                }
+            }
+        }
+        unsigned long now = net_ticks();
+        if (max_ticks && now - t0 >= max_ticks) return -1;
+        if (now >= next_send) {
+            net_udp_send(ni, server, 53, q, qlen);
+            next_send = now + 18;
+        }
     }
-    return -1;
 }
 
 #endif

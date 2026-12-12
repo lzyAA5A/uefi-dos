@@ -921,6 +921,30 @@ void nic_report(void)
         plat_puts(" Initialize=0x");
         put_hex_u32(plat_net_status(1));
         plat_puts(")\n");
+        /* A NIC that opened and then refuses to transmit should say why:
+         * the firmware's own EFI_STATUS beats a count of failures. */
+        plat_puts("NET: wire state ");
+        put_dec((u32)plat_net_state());
+        plat_puts(", last tx status 0x");
+        put_hex_u32(plat_net_status(2));
+        plat_puts(" last rx status 0x");
+        put_hex_u32(plat_net_status(3));
+        plat_puts("\n");
+        plat_puts("NET: wire mode: hdr ");
+        put_dec(plat_net_mode(0));
+        plat_puts(" maxpkt ");
+        put_dec(plat_net_mode(1));
+        plat_puts(" iftype ");
+        put_dec(plat_net_mode(2));
+        plat_puts(" state ");
+        put_dec(plat_net_mode(4));
+        plat_puts(" hwaddr ");
+        put_dec(plat_net_mode(5));
+        plat_puts(" filters mask 0x");
+        put_hex_u32(plat_net_mode(7));
+        plat_puts(" status 0x");
+        put_hex_u32(plat_net_mode(6));
+        plat_puts("\n");
     } else {
         plat_puts(" -- nothing on this machine is wired to a NIC\n");
     }

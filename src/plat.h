@@ -109,6 +109,11 @@ int  plat_net_send(const void *frame, int len);
 int  plat_net_recv(void *buf, int max);
 int  plat_net_stage(void);
 u32  plat_net_status(int which);
+/* Mode->State (1 = started, 2 = initialized) and the diagnosis for a NIC that
+ * opened and then refuses to transmit: plat_net_status(2) is the EFI_STATUS of
+ * the last Transmit(), plat_net_status(3) of the last Receive(). */
+int  plat_net_state(void);
+u32  plat_net_mode(int which);   /* 0 MediaHeaderSize 1 MaxPacket 2 IfType 3 Filter 4 State 5 HwAddrSize */
 void plat_banner(const char *s);        /* serial/mirror output hook */
 void plat_video_show(const u8 *vram);   /* render emulated 80x25 text screen */
 /* Graphics mode support (INT 10h mode 13h / VESA linear framebuffer).

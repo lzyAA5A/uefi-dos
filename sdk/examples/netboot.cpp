@@ -208,7 +208,7 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
     net_ip resolved;
     bool dns_ok = false;
     if (lease.have_dns)
-        dns_ok = net_dns(&ni, lease.dns, dns_name, &resolved, 64) == 0 &&
+        dns_ok = net_dns(&ni, lease.dns, dns_name, &resolved, 55) == 0 &&
                  !net_ip_eq(resolved, net_make_ip(0, 0, 0, 0));
     u::puts("       DNS: ");
     u::puts(dns_name);
