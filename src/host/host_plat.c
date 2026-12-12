@@ -1144,7 +1144,147 @@ static int h_wire_dns_reply(const u8 *frame, int len)
     return 14 + newtot;
 }
 
-/* One peer, four protocols: hand the frame to whichever one recognises it. */
+/* A one-opinion TCP server on the synthetic wire: it answers a GET with a
+ * fixed page.  State is one connection, which is all a test needs -- and it
+ * makes the harness exercise SYN / SYN-ACK / data / FIN instead of only UDP. */
+static struct {
+    int active;
+    u16 sport;
+    u32 our_seq, their_seq;
+    int replied, fin_sent;
+} h_tcp;
+
+static unsigned long h_wire_n_tcp;
+
+static u32 h_rd32be(const u8 *p)
+{
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static void h_wr32be(u8 *p, u32 v)
+{
+    p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v;
+}
+
+static u32 h_sum16(const u8 *p, int len, u32 sum)
+{
+    for (int i = 0; i + 1 < len; i += 2) sum += (u32)(((u16)p[i] << 8) | p[i + 1]);
+    if (len & 1) sum += (u32)((u16)p[len - 1] << 8);
+    return sum;
+}
+
+static u16 h_tcp_cksum(const u8 *src4, const u8 *dst4, const u8 *tcp, int tlen)
+{
+    u32 sum = 0;
+    sum = h_sum16(src4, 4, sum);
+    sum = h_sum16(dst4, 4, sum);
+    sum += 6;
+    sum += (u32)tlen;
+    sum = h_sum16(tcp, tlen, sum);
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (u16)(~sum & 0xFFFF);
+}
+
+static int h_tcp_build(const u8 *frame, u16 sport, u16 dport, u32 seq, u32 ackn,
+                       u8 flags, const u8 *payload, int plen)
+{
+    const u8 *ip = frame + 14;
+    u8 *r = h_wire_reply;
+    h_copy(r, frame + 6, 6);
+    h_copy(r + 6, h_wire_mac, 6);
+    h_wr16be(r + 12, 0x0800);
+    u8 *o = r + 14;
+    int tot = 20 + 20 + plen;
+    o[0] = 0x45; o[1] = 0;
+    h_wr16be(o + 2, (u16)tot);
+    h_wr16be(o + 4, 0x2000);
+    h_wr16be(o + 6, 0);
+    o[8] = 64;
+    o[9] = 6;
+    h_wr16be(o + 10, 0);
+    h_copy(o + 12, ip + 16, 4);
+    h_copy(o + 16, ip + 12, 4);
+    h_wr16be(o + 10, h_cksum(o, 20));
+    u8 *t = o + 20;
+    h_wr16be(t, sport);
+    h_wr16be(t + 2, dport);
+    h_wr32be(t + 4, seq);
+    h_wr32be(t + 8, ackn);
+    t[12] = 0x50;
+    t[13] = flags;
+    h_wr16be(t + 14, 4096);
+    h_wr16be(t + 16, 0);
+    h_wr16be(t + 18, 0);
+    if (plen > 0) h_copy(t + 20, payload, plen);
+    h_wr16be(t + 16, h_tcp_cksum(o + 12, o + 16, t, 20 + plen));
+    return 14 + tot;
+}
+
+static const char h_tcp_page[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/plain\r\n"
+    "Content-Length: 29\r\n"
+    "\r\n"
+    "UEFI-DOS harness wire: hello\n";
+
+static int h_wire_tcp_reply(const u8 *frame, int len)
+{
+    if (h_rd16be(frame + 12) != 0x0800) return 0;
+    const u8 *ip = frame + 14;
+    int ihl = (ip[0] & 0x0F) * 4;
+    int tot = (int)h_rd16be(ip + 2);
+    if (ip[9] != 6 || ihl < 20 || tot < ihl + 20 || 14 + tot > len) return 0;
+    const u8 *t = ip + ihl;
+    u16 sport = h_rd16be(t), dport = h_rd16be(t + 2);
+    if (dport != 80) return 0;
+    int hlen = (t[12] >> 4) * 4;
+    int dlen = tot - ihl - hlen;
+    if (hlen < 20 || dlen < 0) return 0;
+    u32 seq = h_rd32be(t + 4);
+    u8 flags = t[13];
+    if (flags & 0x02) {                                   /* SYN */
+        h_tcp.active = 1;
+        h_tcp.sport = sport;
+        h_tcp.our_seq = 0x3B3B0001u;
+        h_tcp.their_seq = seq + 1;
+        h_tcp.replied = 0;
+        h_tcp.fin_sent = 0;
+        int r = h_tcp_build(frame, 80, sport, h_tcp.our_seq, h_tcp.their_seq, 0x12, 0, 0);
+        h_tcp.our_seq += 1;
+        return r;
+    }
+    if (!h_tcp.active || sport != h_tcp.sport) return 0;
+    if (flags & 0x04) { h_tcp.active = 0; return 0; }      /* RST */
+    if (dlen > 0) {
+        h_tcp.their_seq = seq + (u32)dlen;
+        if (!h_tcp.replied) {
+            h_tcp.replied = 1;
+            int blen = (int)sizeof(h_tcp_page) - 1;
+            int r = h_tcp_build(frame, 80, sport, h_tcp.our_seq, h_tcp.their_seq, 0x18,
+                                (const u8 *)h_tcp_page, blen);
+            h_tcp.our_seq += (u32)blen;
+            return r;
+        }
+        return h_tcp_build(frame, 80, sport, h_tcp.our_seq, h_tcp.their_seq, 0x10, 0, 0);
+    }
+    if (flags & 0x01) {                                    /* FIN */
+        h_tcp.their_seq = seq + 1;
+        int r = h_tcp_build(frame, 80, sport, h_tcp.our_seq, h_tcp.their_seq, 0x11, 0, 0);
+        h_tcp.our_seq += 1;
+        h_tcp.active = 0;
+        return r;
+    }
+    if (h_tcp.replied && !h_tcp.fin_sent) {                 /* close like HTTP/1.0 */
+        h_tcp.fin_sent = 1;
+        int r = h_tcp_build(frame, 80, sport, h_tcp.our_seq, h_tcp.their_seq, 0x11, 0, 0);
+        h_tcp.our_seq += 1;
+        h_tcp.active = 0;
+        return r;
+    }
+    return 0;
+}
+
+/* One peer, five protocols: hand the frame to whichever one recognises it. */
 static int h_wire_respond(const u8 *frame, int len)
 {
     int r = h_wire_arp_reply(frame, len);
@@ -1155,8 +1295,12 @@ static int h_wire_respond(const u8 *frame, int len)
     if (r > 0) { h_wire_n_dhcp++; return r; }
     r = h_wire_dns_reply(frame, len);
     if (r > 0) { h_wire_n_dns++; return r; }
+    r = h_wire_tcp_reply(frame, len);
+    if (r > 0) { h_wire_n_tcp++; return r; }
     return 0;
 }
+
+int plat_host_wire_tcp(void) { return (int)(h_wire_n_tcp & 0x7FFFFFFFul); }
 
 int plat_net_present(void) { return h_wire_env(); }
 int plat_net_link(void)    { return h_wire_env(); }

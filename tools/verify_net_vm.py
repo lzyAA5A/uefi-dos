@@ -36,12 +36,16 @@ AUTOEXEC = [
     "NET",
     "RUN64 TOOLS\\NETBOOT.EXE --log \\NETLOG.TXT",
     "RUN64 TOOLS\\NETBOOT.EXE --log \\NETDNS.TXT --dns www.example.com",
+    "RUN64 TOOLS\\NETBOOT.EXE --log \\NETALL.TXT --dns www.example.com --http www.example.com",
     "ECHO.",
     "ECHO ==== NETLOG.TXT ====",
     "TYPE \\NETLOG.TXT",
     "ECHO.",
     "ECHO ==== NETDNS.TXT ====",
     "TYPE \\NETDNS.TXT",
+    "ECHO.",
+    "ECHO ==== NETALL.TXT ====",
+    "TYPE \\NETALL.TXT",
 ]
 
 CONFIG_SYS = ["FILES=40", "LASTDRIVE=D", "EXECHIGH=ON", "MOUSESPEED=2"]
@@ -52,6 +56,8 @@ EXPECTED = [
     ("firmware NIC opened", "firmware NIC: opened"),
     ("dhcp+arp+ping run", "NETBOOT: 8 ok, 0 failed"),
     ("dns run", "NETBOOT: 9 ok, 0 failed"),
+    ("dns + tcp run", "NETBOOT: 10 ok, 0 failed"),
+    ("a page came back", "HTTP/1."),
     ("a name resolved", "DNS: "),
 ]
 

@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.25.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.26.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8276,3 +8276,53 @@ its DHCP lease and its DNS answer and no ARP reply at all, while the same
 binary passed on e1000.  `plat_net_send()` pads to 60 now, where a NIC would,
 and `python tools\verify_net_vm.py` reports `e1000 PASS / virtio PASS`.
 
+
+## Round 88 -- TCP, and the first feature here that worked first try (1.26.0)
+
+The IP stack could send datagrams (`net_udp_send`) and ask a name (`net_dns`),
+and it could not hold a conversation: no stream, so no HTTP and nothing else a
+program actually does with a network.  Round 88 adds the client half of TCP to
+`sdk/include/uefidos/net.h`.
+
+* `net_conn { peer, dport, sport, snd_nxt, rcv_nxt, state }` with one rule:
+  `snd_nxt` is the number of the *next byte*, so SYN and FIN each consume one
+  number and data consumes its length.
+* `net_tcp_open()` (SYN retransmitted every 18 ticks until 110 ticks, about
+  6 s), `net_tcp_send()` (`PSH|ACK`, MSS 1400), `net_tcp_recv()` (in order only;
+  a segment that is not next is answered with the ACK we have and dropped),
+  `net_tcp_close()` (`FIN|ACK`), and `net_http_get()` above them.
+* The checksum needs the IPv4 pseudo-header, which `net_cksum()` cannot carry,
+  so `net_tcp_cksum()` sums src + dst + protocol + length first.
+
+Testability was the real work.  A client with no server cannot be tested, so
+both media got the smallest useful one: `vnet_tcp()` in `src/emu/nic.c`
+(10.0.2.2:80) and `h_wire_tcp_reply()` in `src/host/host_plat.c`
+(192.168.1.1:80, `UEFIDOS_WIRE=1`).  Each answers SYN with SYN|ACK, sends one
+canned `HTTP/1.0 200 OK` page whose body names its medium, and closes the way an
+HTTP/1.0 server does.  `NETBOOT --http HOST [--path /x]` then runs the whole
+conversation and asserts that the answer starts with `HTTP/` -- not that
+"something came back", which a RST or a stray ARP reply also satisfies.
+
+Results: virtual LAN `TCP: GET / from 10.0.2.2 -> HTTP/1.0 200 OK (93
+bytes)`, harness wire `-> HTTP/1.0 200 OK (94 bytes)`, `NETBOOT: 9 ok, 0 failed`
+on both media, 10 ok with `--dns` and `--http` together.
+
+Then the run that mattered failed.  Under QEMU + EDK2 the same binary reached a
+real web server's handshake and then printed `-- no HTTP answer` with
+`tcp debug: segments 3, first 0 byte(s)`: three segments matched the connection,
+none carried a byte.  `net_tcp_recv()` was handing the caller's buffer to the
+poll, so any segment bigger than the caller's free space was dropped and -- worse
+-- never acknowledged, which made the peer retransmit it for ever.  Our two test
+servers send 93 and 94 bytes; a real server sends a full MSS, and the first
+segment of that page was 1400 bytes against a 512-byte request buffer.  The fix
+is `net_conn.rx[NET_TCP_MSS]`: take one whole segment off the wire, acknowledge
+it, serve the caller out of the buffer in pieces, and advertise a window of
+exactly that size.  Afterwards: `TCP: GET / from www.example.com -> HTTP/1.1 200
+OK  (511 bytes)`.
+
+`python tools\verify_net_vm.py` now asserts `NETBOOT: 10 ok, 0 failed` and
+`HTTP/1.` on e1000 and on virtio-net, so the automated firmware regression
+covers DNS *and* TCP against the open internet without a machine on a cable --
+which is also the honest way to say that the canned answers were never going to
+catch this one.  `--itest` 96 passed, 0 failed; Windows 2.10 still reaches its
+desktop.

@@ -63,6 +63,31 @@ bool ip_zero(net_ip ip)
     return ip.b[0] == 0 && ip.b[1] == 0 && ip.b[2] == 0 && ip.b[3] == 0;
 }
 
+// "--name value" out of the command line; null when the option is not there.
+const char *opt_value(const char *args, const char *name, char *out, int cap)
+{
+    if (!args || !out || cap < 2) return 0;
+    int nl = 0;
+    while (name[nl]) nl++;
+    for (const char *p = args; *p; p++) {
+        if (p[0] != '-' || p[1] != '-') continue;
+        int i = 0;
+        while (i < nl && p[2 + i] == name[i]) i++;
+        if (i != nl) continue;
+        const char *v = p + 2 + nl;
+        if (*v != ' ' && *v != '\t' && *v != '=' && *v != 0) continue;
+        while (*v == ' ' || *v == '\t' || *v == '=') v++;
+        int n = 0;
+        while (v[n] && v[n] != ' ' && v[n] != '\t' && n < cap - 1) {
+            out[n] = v[n];
+            n++;
+        }
+        out[n] = 0;
+        return out;
+    }
+    return 0;
+}
+
 }   // namespace
 
 extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
@@ -266,6 +291,64 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
         u::puts(" -- the lease carried no DNS server\n");
     }
     if (dns_is_check) say_ok("DNS: the name resolved through the leased server", dns_ok);
+
+    // ---- 4c. TCP: fetch a page ------------------------------------------
+    // The only proof that TCP works is a conversation with a real server: SYN,
+    // SYN-ACK, request out, response in, FIN.  `--http HOST` names one (a
+    // dotted quad skips the resolver); without it nothing is sent, because not
+    // every LAN has a web server and a test that assumes one is not a test.
+    static char http_host[64];
+    static char http_path[64];
+    static char page[512];
+    http_host[0] = 0;
+    http_path[0] = 0;
+    opt_value(args, "http", http_host, (int)sizeof(http_host));
+    opt_value(args, "path", http_path, (int)sizeof(http_path));
+    bool http_wanted = http_host[0] != 0;
+    bool http_ok = false;
+    if (http_wanted) {
+        int got = net_http_get(&ni, http_host, http_path[0] ? http_path : "/",
+                               lease.have_dns ? lease.dns : net_make_ip(0, 0, 0, 0),
+                               page, (int)sizeof(page), 110);
+        char status[32];
+        int k = 0;
+        for (int i = 0; i < got && i < 28 && page[i] != '\r' && page[i] != '\n'; i++)
+            status[k++] = page[i];
+        status[k] = 0;
+        http_ok = got > 0 && status[0] == 'H' && status[1] == 'T' && status[2] == 'T' &&
+                  status[3] == 'P' && status[4] == '/';
+        u::puts("       TCP: GET ");
+        u::puts(http_path[0] ? http_path : "/");
+        u::puts(" from ");
+        u::puts(http_host);
+        if (http_ok) {
+            u::puts(" -> ");
+            u::puts(status);
+            u::puts("  (");
+            u::putu((unsigned long)got);
+            u::puts(" bytes)\n");
+        } else {
+            u::puts(" -- no HTTP answer");
+            if (got < 0) u::puts(" (the connection never opened)");
+            u::newline();
+            int seg = 0, fl = 0;
+            unsigned char fb[16];
+            net_tcp_debug(&seg, &fl, fb);
+            static const char *hex = "0123456789ABCDEF";
+            u::puts("       tcp debug: segments ");
+            u::putu((unsigned long)seg);
+            u::puts(", first ");
+            u::putu((unsigned long)fl);
+            u::puts(" byte(s):");
+            for (int i = 0; i < fl; i++) {
+                u::putc(' ');
+                u::putc(hex[fb[i] >> 4]);
+                u::putc(hex[fb[i] & 0xF]);
+            }
+            u::newline();
+        }
+        say_ok("TCP: a status line came back", http_ok);
+    }
 
     // ---- 5. the counters saw the traffic --------------------------------
     unsigned short tx1, rx1, drop1, pend1;

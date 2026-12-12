@@ -67,7 +67,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.25.0 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.26.0 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
@@ -82,6 +82,7 @@ WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
     'ECHO   NET      which medium the network card is on: MAC, link, counters',
     'ECHO   NETBOOT  DHCP an address, then ARP + ping it -- works on any LAN',
+    'ECHO      RUN64 TOOLS\NETBOOT.EXE --http www.example.com  (TCP: fetch a page)',
     'ECHO   NETWIRE  DHCP DISCOVER through the card -- proves the real wire',
     'ECHO   NET16    drive the DP8390 registers from a 16-bit DOS program',
     'ECHO   (NETWIRE needs a DHCP server on the LAN; any home router is one)',

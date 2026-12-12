@@ -707,15 +707,100 @@ it is the regression that would have caught all three 1.24.1 bugs in a minute.
    single LF per source line break: CRLF, a lone CR and a lone LF each give one
    break, and a CR split across a 512-byte read still works.
 
+## TCP: a real conversation, and the server that made it testable (1.26.0)
+
+`net_udp_send()` proves that datagrams leave and come back; nothing proved that
+a *stream* works, and a stream is what a program that talks to a network
+actually needs.  1.26.0 adds the client half of TCP to
+`sdk/include/uefidos/net.h` -- `net_tcp_open()`, `net_tcp_send()`,
+`net_tcp_recv()`, `net_tcp_close()` and `net_http_get()` on top of them.
+
+* **`net_conn`** (`peer`, `dport`, `sport`, `snd_nxt`, `rcv_nxt`, `state`) keeps
+  the sequence space, with one rule: `snd_nxt` is the number of the *next byte
+  we will send*, so a SYN or a FIN consumes one number and data consumes its
+  length.
+* **No options, no window scaling, no reassembly.**  MSS 1400, a 2048-byte
+  advertised window, and a segment that is not the next expected one is answered
+  with the ACK we already have and dropped -- the peer retransmits.  A
+  three-way handshake, `PSH|ACK` data in both directions and a `FIN|ACK` close
+  is the whole state machine (`state`: 0 closed, 1 SYN sent, 2 established,
+  3 peer closed).
+* **Every wait is bounded by the BIOS tick**, not by a poll counter: that was
+  1.24.1's DNS bug in one sentence.  `net_tcp_open()` retransmits its SYN every
+  18 ticks until `max_ticks` (110 = ~6 s) runs out.
+* **The checksum needs the IPv4 pseudo-header**, so `net_tcp_cksum()` sums the
+  two addresses, the protocol number and the segment length before the segment
+  itself; `net_cksum()` cannot carry that.
+
+### Two servers, so the client is testable at all
+
+A client with no server is a client nobody can test, and neither medium had one.
+Both got the smallest useful answer:
+
+* `vnet_tcp()` in `src/emu/nic.c` -- the in-emulator LAN (10.0.2.2:80) answers
+  `SYN` with `SYN|ACK`, sends one canned page (`HTTP/1.0 200 OK`, body
+  `UEFI-DOS virtual LAN: hello`) and closes the way an HTTP/1.0 server does.
+* `h_wire_tcp_reply()` in `src/host/host_plat.c` -- the synthetic wire
+  (192.168.1.1:80, `UEFIDOS_WIRE=1`) does the same with a body naming the wire,
+  so a run says which medium answered.
+
+Each keeps one connection at a time (`g_tcp_srv` / `h_tcp`), which is all a test
+needs.  `NETBOOT --http HOST [--path /x]` drives the whole conversation:
+
+```
+RUN64 TOOLS\NETBOOT.EXE --http 10.0.2.2        virtual LAN: HTTP/1.0 200 OK
+RUN64 TOOLS\NETBOOT.EXE --http 192.168.1.1     harness wire: HTTP/1.0 200 OK
+RUN64 TOOLS\NETBOOT.EXE --http www.example.com real hardware: the internet
+```
+
+`--http` accepts a name or a dotted quad (`net_parse_ip()`), so a hardware run
+can skip the resolver, and `--path` picks the request target.  The check is not
+"something came back" but "the first five bytes are `HTTP/`": a RST, a stray ARP
+reply and a firmware error all fail it, while a page from a real server passes.
+
+### What the internet found that a canned answer never would
+
+The client passed on the virtual LAN and on the harness wire on the first
+attempt, and `tools/verify_net_vm.py` -- QEMU + EDK2 with an e1000 behind a
+stack we did not write -- passed the DHCP, ARP, ICMP and DNS runs and then
+failed the new TCP one: `TCP: GET / from www.example.com -- no HTTP answer`,
+with `tcp debug: segments 3, first 0 byte(s)`.  The handshake had worked (the
+server acknowledged the request), so the request was on the wire and the answer
+was not arriving.
+
+The cause was in `net_tcp_recv()`: it handed the caller's buffer straight to the
+poll, so a segment larger than the caller's remaining space was *dropped* --
+and a dropped segment is never acknowledged, so the peer retransmitted it for
+ever.  Neither test server could have shown this: they send 93 and 94 bytes,
+while a real server sends a full MSS, and this page's first segment was 1400
+bytes into the 512-byte request buffer.
+
+The fix is a receive buffer belonging to the connection: `net_conn.rx[NET_TCP_MSS]`.
+`net_tcp_recv()` takes one whole segment off the wire, acknowledges it, and then
+serves the caller's buffer out of `rx` in as many pieces as it takes; the
+advertised window is `NET_TCP_MSS`, so the peer cannot exceed that buffer.
+After the fix the same binary reports `TCP: GET / from www.example.com ->
+HTTP/1.1 200 OK  (511 bytes)` -- a real page, from a real server, over real
+firmware.
+
+The lesson is not "test earlier".  It is that **the shape of a test decides
+which bugs are reachable**: a canned answer is never bigger than the caller's
+buffer, so it cannot find a buffer-size bug.  The two small servers were still
+worth writing -- they let the harness test TCP at all, in six seconds, and they
+keep the client honest about the handshake -- but the bug was found by the
+server we did not write.
+
 ## What is deliberately not done yet
 
 * **A DHCP client on the 16-bit side.**  `NETWIRE.COM` sends a DISCOVER and
   prints the OFFER; it does not adopt the address or keep a lease.  `NETBOOT.EXE`
   does both, from the native side, but a real-mode TSR-less client would need the
   same code written twice.
-* **DNS, TCP.**  Name lookup and a byte stream are each a project of their own;
-  the stack is ARP + ICMP echo + UDP by design, and `docs/network.md` would
-  rather be short and true than long and aspirational.
+* **TCP beyond one connection.**  The client in `sdk/include/uefidos/net.h`
+  opens one connection: in order, no options, no window scaling, no reassembly,
+  no retransmission of *data* (only the SYN is retried) and no server side.  It
+  is sized for a request/response conversation such as HTTP, not for a
+  long-lived stream over a lossy link.
 * **Interrupt-driven operation.**  `IMR` is stored but nothing raises IRQ 5, so
   a driver that waits for an interrupt will hang.  Polling is the contract; the
   `WIRE_SKIP_EVERY` fix above is part of keeping that contract honest.
@@ -729,6 +814,6 @@ it is the regression that would have caught all three 1.24.1 bugs in a minute.
 | --- | --- |
 | `NET` | card registers, MAC, ring pointers, counters, last ARP target, last frame head |
 | `RUN64 TOOLS\NETPROBE.EXE` | the six-check network probe, native 32/64-bit (on the USB stick) |
-| `RUN64 TOOLS\NETBOOT.EXE` | DHCP -> ARP -> ICMP with no address assumed: the test for real hardware |
+| `RUN64 TOOLS\NETBOOT.EXE [--dns NAME] [--http HOST [--path /x]]` | DHCP -> ARP -> ICMP, then a name and a TCP page: no address assumed, so it is the test for real hardware |
 | `TOOLS\NET16.COM` | the same card from 16-bit DOS: DP8390 registers + `INT 7Fh` |
 | `docs/cpp11.md` | the C++11 side of the same SDK the probe is written in |

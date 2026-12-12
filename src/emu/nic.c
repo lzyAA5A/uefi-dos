@@ -372,6 +372,155 @@ static int vnet_dns(const u8 *frame, int len, u8 *reply)
     return 14 + newtot;
 }
 
+/* ---- a TCP server with exactly one opinion ----------------------------- */
+/* A real LAN has a web server; the virtual one answers a GET with a fixed
+ * page.  That is enough to prove a client's whole TCP path (SYN / SYN-ACK /
+ * ACK, data both ways, FIN) instead of only UDP.  State is kept for one
+ * connection at a time, which is all a test needs. */
+static struct {
+    int  active;
+    u16  sport, dport;                /* the client's source and destination */
+    u32  our_seq, their_seq;
+    int  replied, fin_sent;
+} g_tcp_srv;
+
+static u32 rd32be(const u8 *p)
+{
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static void wr32be(u8 *p, u32 v)
+{
+    p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v;
+}
+
+static u32 sum16(const u8 *p, int len, u32 sum)
+{
+    for (int i = 0; i + 1 < len; i += 2) sum += (u32)(((u16)p[i] << 8) | p[i + 1]);
+    if (len & 1) sum += (u32)((u16)p[len - 1] << 8);
+    return sum;
+}
+
+static u16 tcp_cksum(const u8 *src4, const u8 *dst4, const u8 *tcp, int len)
+{
+    u32 sum = 0;
+    sum = sum16(src4, 4, sum);
+    sum = sum16(dst4, 4, sum);
+    sum += 6;                                  /* protocol */
+    sum += (u32)len;
+    sum = sum16(tcp, len, sum);
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (u16)(~sum & 0xFFFF);
+}
+
+/* Builds eth + IPv4 + TCP (+ payload) answering `frame`, addresses swapped. */
+static int tcp_build(const u8 *frame, u8 *reply, u16 sport, u16 dport,
+                     u32 seq, u32 ackn, u8 flags, const u8 *payload, int plen)
+{
+    const u8 *ip = frame + 14;
+    mem_copy(reply, frame + 6, 6);             /* dst = the guest */
+    mem_copy(reply + 6, g_host_mac, 6);
+    wr16be(reply + 12, 0x0800);
+    u8 *o = reply + 14;
+    int tot = 20 + 20 + plen;
+    o[0] = 0x45; o[1] = 0;
+    wr16be(o + 2, (u16)tot);
+    wr16be(o + 4, 0x2000);
+    wr16be(o + 6, 0);
+    o[8] = 64;
+    o[9] = 6;
+    wr16be(o + 10, 0);
+    mem_copy(o + 12, ip + 16, 4);              /* src = our address */
+    mem_copy(o + 16, ip + 12, 4);              /* dst = the guest */
+    wr16be(o + 10, ip_checksum(o, 20));
+    u8 *t = o + 20;
+    wr16be(t, sport);
+    wr16be(t + 2, dport);
+    wr32be(t + 4, seq);
+    wr32be(t + 8, ackn);
+    t[12] = 0x50;                              /* 5 words, no options */
+    t[13] = flags;
+    wr16be(t + 14, 4096);
+    wr16be(t + 16, 0);
+    wr16be(t + 18, 0);
+    if (plen > 0) mem_copy(t + 20, payload, plen);
+    wr16be(t + 16, tcp_cksum(o + 12, o + 16, t, 20 + plen));
+    return 14 + tot;
+}
+
+static const char g_tcp_page[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/plain\r\n"
+    "Content-Length: 28\r\n"
+    "\r\n"
+    "UEFI-DOS virtual LAN: hello\n";
+
+static int vnet_tcp(const u8 *frame, int len, u8 *reply)
+{
+    const u8 *ip = frame + 14;
+    int ihl = (ip[0] & 0x0F) * 4;
+    int tot = (int)rd16be(ip + 2);
+    if (ihl < 20 || tot < ihl + 20 || 14 + tot > len) return 0;
+    const u8 *t = ip + ihl;
+    u16 sport = rd16be(t), dport = rd16be(t + 2);
+    if (dport != 80) return 0;
+    int hlen = (t[12] >> 4) * 4;
+    int dlen = tot - ihl - hlen;
+    if (hlen < 20 || dlen < 0) return 0;
+    u32 seq = rd32be(t + 4);
+    u8 flags = t[13];
+    if (flags & 0x02) {                        /* SYN */
+        g_tcp_srv.active = 1;
+        g_tcp_srv.sport = sport;
+        g_tcp_srv.dport = dport;
+        g_tcp_srv.our_seq = 0x2A2A0001u;
+        g_tcp_srv.their_seq = seq + 1;
+        g_tcp_srv.replied = 0;
+        g_tcp_srv.fin_sent = 0;
+        int r = tcp_build(frame, reply, 80, sport, g_tcp_srv.our_seq,
+                          g_tcp_srv.their_seq, 0x12 /* SYN|ACK */, 0, 0);
+        g_tcp_srv.our_seq += 1;
+        return r;
+    }
+    if (!g_tcp_srv.active || sport != g_tcp_srv.sport) return 0;
+    if (flags & 0x04) {                        /* RST */
+        g_tcp_srv.active = 0;
+        return 0;
+    }
+    if (dlen > 0) {                            /* the request itself */
+        g_tcp_srv.their_seq = seq + (u32)dlen;
+        if (!g_tcp_srv.replied) {
+            g_tcp_srv.replied = 1;
+            int blen = (int)sizeof(g_tcp_page) - 1;
+            int r = tcp_build(frame, reply, 80, sport, g_tcp_srv.our_seq,
+                              g_tcp_srv.their_seq, 0x18 /* PSH|ACK */,
+                              (const u8 *)g_tcp_page, blen);
+            g_tcp_srv.our_seq += (u32)blen;
+            return r;
+        }
+        return tcp_build(frame, reply, 80, sport, g_tcp_srv.our_seq,
+                         g_tcp_srv.their_seq, 0x10 /* ACK */, 0, 0);
+    }
+    if (flags & 0x01) {                        /* FIN */
+        g_tcp_srv.their_seq = seq + 1;
+        int r = tcp_build(frame, reply, 80, sport, g_tcp_srv.our_seq,
+                          g_tcp_srv.their_seq, 0x11 /* FIN|ACK */, 0, 0);
+        g_tcp_srv.our_seq += 1;
+        g_tcp_srv.active = 0;
+        return r;
+    }
+    /* A bare ACK: if the page is out, close the way an HTTP/1.0 server does. */
+    if (g_tcp_srv.replied && !g_tcp_srv.fin_sent) {
+        g_tcp_srv.fin_sent = 1;
+        int r = tcp_build(frame, reply, 80, sport, g_tcp_srv.our_seq,
+                          g_tcp_srv.their_seq, 0x11 /* FIN|ACK */, 0, 0);
+        g_tcp_srv.our_seq += 1;
+        g_tcp_srv.active = 0;
+        return r;
+    }
+    return 0;
+}
+
 static void vnet_send(const u8 *frame, int len)
 {
     if (len < 42) return;                       /* pad short frames */
@@ -467,6 +616,8 @@ static void vnet_send(const u8 *frame, int len)
                     wr16be(ou + 6, 0);                       /* UDP checksum off */
                     rlen = 14 + tot;
                 }
+            } else if (proto == 6 && to_host && tot >= ihl + 20) {   /* TCP */
+                rlen = vnet_tcp(frame, len, reply);
             }
         }
     }

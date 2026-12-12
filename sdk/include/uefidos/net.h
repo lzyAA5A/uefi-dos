@@ -583,4 +583,315 @@ static __attribute__((unused)) int net_dns(net_if *ni, net_ip server, const char
     }
 }
 
+/* ---- TCP: one connection, in order, no options ------------------------- */
+/* Enough TCP to fetch http://<host>/ with a GET: open (SYN, SYN-ACK, ACK),
+ * send, receive, close.  No options, no window scaling, no reassembly -- a
+ * segment that is not the next expected one is answered with the ACK we have
+ * and dropped, and the peer retransmits.  Every wait is bounded by the BIOS
+ * tick, because a poll counter is microseconds and a network is not (1.24.1's
+ * DNS bug was exactly that).
+ *
+ * Sequence bookkeeping: `snd_nxt` is the sequence number of the next byte we
+ * will send, so a SYN or FIN consumes one number and data consumes its length.
+ * `rcv_nxt` is the next byte we expect from the peer. */
+#define NET_TCP_FIN 0x01
+#define NET_TCP_SYN 0x02
+#define NET_TCP_RST 0x04
+#define NET_TCP_PSH 0x08
+#define NET_TCP_ACK 0x10
+#define NET_TCP_MSS 1400
+
+typedef struct net_conn {
+    net_ip peer;
+    unsigned short dport;
+    unsigned short sport;
+    unsigned long snd_nxt;
+    unsigned long rcv_nxt;
+    int state;                    /* 0 closed, 1 SYN sent, 2 established, 3 peer closed */
+    /* One segment's worth of received bytes.  A real server sends segments of
+     * up to a full MSS, which is usually bigger than the caller's buffer, so the
+     * data is taken off the wire whole and handed out in pieces: dropping an
+     * oversized segment instead means ACKing nothing and waiting for ever while
+     * the peer retransmits it. */
+    unsigned char rx[NET_TCP_MSS];
+    int rx_len;
+    int rx_pos;
+} net_conn;
+
+static __attribute__((unused)) unsigned int net_add_words(unsigned int sum,
+                                                         const unsigned char *p, int len)
+{
+    for (int i = 0; i + 1 < len; i += 2) sum += (unsigned int)((p[i] << 8) | p[i + 1]);
+    if (len & 1) sum += (unsigned int)(p[len - 1] << 8);
+    return sum;
+}
+
+static __attribute__((unused)) unsigned short net_tcp_cksum(const net_if *ni, net_ip dst,
+                                                           const unsigned char *seg, int len)
+{
+    unsigned int sum = 0;
+    sum = net_add_words(sum, ni->ip.b, 4);
+    sum = net_add_words(sum, dst.b, 4);
+    sum += 6;                                               /* protocol */
+    sum += (unsigned int)len;                               /* TCP length */
+    sum = net_add_words(sum, seg, len);
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (unsigned short)(~sum & 0xFFFF);
+}
+
+static __attribute__((unused)) int net_tcp_emit(net_if *ni, net_conn *c, unsigned char flags,
+                                               unsigned long seq, const void *data, int len)
+{
+    net_frame f;
+    if (len < 0 || len > NET_TCP_MSS) return -1;
+    if (!ni->have_gw && net_arp(ni, c->peer, 64) != 0) return -1;
+    net_zero(&f, (int)sizeof(f));
+    int flen = net_build_ip(f.data, ni, ni->gw_mac, c->peer, 6, 20 + len);
+    unsigned char *t = f.data + 34;
+    unsigned long s = seq, a = c->rcv_nxt;
+    net_wr16(t, c->sport);
+    net_wr16(t + 2, c->dport);
+    t[4] = (unsigned char)(s >> 24); t[5] = (unsigned char)(s >> 16);
+    t[6] = (unsigned char)(s >> 8);  t[7] = (unsigned char)s;
+    t[8] = (unsigned char)(a >> 24); t[9] = (unsigned char)(a >> 16);
+    t[10] = (unsigned char)(a >> 8); t[11] = (unsigned char)a;
+    t[12] = 0x50;                                           /* 5 words, no options */
+    t[13] = flags;
+    net_wr16(t + 14, NET_TCP_MSS);                          /* window = one segment */
+    net_wr16(t + 16, 0);
+    net_wr16(t + 18, 0);
+    if (len > 0) net_copy(t + 20, data, len);
+    net_wr16(t + 16, net_tcp_cksum(ni, c->peer, t, 20 + len));
+    return net_send(f.data, flen);
+}
+
+/* One non-blocking look at the wire.  Returns the payload length (0 for a
+ * segment with no data), or -1 when nothing for this connection was queued. */
+static int g_tcp_dbg_seg;
+static int g_tcp_dbg_firstlen;
+static unsigned char g_tcp_dbg_first[16];
+
+static __attribute__((unused)) void net_tcp_debug(int *seg, int *firstlen, unsigned char *first)
+{
+    if (seg) *seg = g_tcp_dbg_seg;
+    if (firstlen) *firstlen = g_tcp_dbg_firstlen;
+    if (first) net_copy(first, g_tcp_dbg_first, 16);
+}
+
+static __attribute__((unused)) int net_tcp_poll(net_if *ni, net_conn *c,
+                                               unsigned char *buf, int max,
+                                               unsigned char *flags, unsigned long *seq)
+{
+    net_frame f;
+    (void)ni;                                               /* the card is the API's */
+    f.len = net_recv(f.data, NET_FRAME_MAX);
+    if (f.len < 42 || net_rd16(f.data + 12) != 0x0800) return -1;
+    const unsigned char *ip = f.data + 14;
+    int ihl = (ip[0] & 0x0F) * 4;
+    if (ip[9] != 6 || f.len < 14 + ihl + 20) return -1;
+    if (!net_same(ip + 12, c->peer.b, 4)) return -1;
+    const unsigned char *t = ip + ihl;
+    if (net_rd16(t) != c->dport || net_rd16(t + 2) != c->sport) return -1;
+    int hlen = (t[12] >> 4) * 4;
+    int dlen = (int)net_rd16(ip + 2) - ihl - hlen;
+    if (hlen < 20 || dlen < 0) return -1;
+    if (flags) *flags = t[13];
+    if (seq) *seq = ((unsigned long)t[4] << 24) | ((unsigned long)t[5] << 16) |
+                    ((unsigned long)t[6] << 8) | (unsigned long)t[7];
+    if (dlen > max) return -1;
+    if (dlen > 0 && buf) net_copy(buf, t + hlen, dlen);
+    g_tcp_dbg_seg++;
+    if (dlen > 0 && g_tcp_dbg_firstlen == 0) {
+        g_tcp_dbg_firstlen = dlen > 16 ? 16 : dlen;
+        net_copy(g_tcp_dbg_first, t + hlen, g_tcp_dbg_firstlen);
+    }
+    return dlen;
+}
+
+static __attribute__((unused)) int net_tcp_open(net_if *ni, net_ip peer, unsigned short dport,
+                                               net_conn *c, unsigned long max_ticks)
+{
+    if (!ni || !c) return -1;
+    net_zero(c, (int)sizeof(*c));
+    c->peer = peer;
+    c->dport = dport;
+    c->sport = ni->sport++;
+    if (!ni->have_gw && net_arp(ni, peer, 64) != 0) return -1;
+    if (!max_ticks) max_ticks = 110;                        /* ~6 s */
+    unsigned long iss = 0x40000000u + ((unsigned long)(ni->sport & 0x0FFF) << 8);
+    c->snd_nxt = iss + 1;                                   /* the SYN took one */
+    c->rcv_nxt = 0;
+    c->state = 1;
+    unsigned long t0 = net_ticks();
+    unsigned long next_syn = t0;
+    while ((long)(net_ticks() - t0) < (long)max_ticks) {
+        unsigned long now = net_ticks();
+        if ((long)(now - next_syn) >= 0) {
+            if (net_tcp_emit(ni, c, NET_TCP_SYN, iss, 0, 0) != 0) return -1;
+            next_syn = now + 18;
+        }
+        unsigned char fl = 0;
+        unsigned long seq = 0;
+        int n = net_tcp_poll(ni, c, 0, 0, &fl, &seq);
+        if (n < 0) continue;
+        if (fl & NET_TCP_RST) return -2;
+        if ((fl & (NET_TCP_SYN | NET_TCP_ACK)) == (NET_TCP_SYN | NET_TCP_ACK)) {
+            c->rcv_nxt = seq + 1;
+            c->state = 2;
+            net_tcp_emit(ni, c, NET_TCP_ACK, c->snd_nxt, 0, 0);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static __attribute__((unused)) int net_tcp_send(net_if *ni, net_conn *c,
+                                               const void *data, int len)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    int sent = 0;
+    if (c->state != 2) return -1;
+    while (sent < len) {
+        int n = len - sent;
+        if (n > NET_TCP_MSS) n = NET_TCP_MSS;
+        if (net_tcp_emit(ni, c, NET_TCP_PSH | NET_TCP_ACK, c->snd_nxt, p + sent, n) != 0)
+            return -1;
+        c->snd_nxt += (unsigned long)n;
+        sent += n;
+    }
+    return sent;
+}
+
+/* Waits up to max_ticks for payload: >0 bytes copied, 0 timeout,
+ * -1 the peer closed, -2 the peer reset. */
+static __attribute__((unused)) int net_tcp_recv(net_if *ni, net_conn *c,
+                                               void *buf, int max, unsigned long max_ticks)
+{
+    unsigned char *out = (unsigned char *)buf;
+    if (max <= 0) return 0;
+    for (;;) {
+        /* Anything left over from the last segment is served first. */
+        if (c->rx_pos < c->rx_len) {
+            int n = c->rx_len - c->rx_pos;
+            if (n > max) n = max;
+            net_copy(out, c->rx + c->rx_pos, n);
+            c->rx_pos += n;
+            return n;
+        }
+        if (c->state == 3) return -1;
+        if (!max_ticks) max_ticks = 55;
+        unsigned long t0 = net_ticks();
+        int got = 0;
+        while ((long)(net_ticks() - t0) <= (long)max_ticks) {
+            unsigned char fl = 0;
+            unsigned long seq = 0;
+            int n = net_tcp_poll(ni, c, c->rx, NET_TCP_MSS, &fl, &seq);
+            if (n < 0) continue;
+            if (fl & NET_TCP_RST) { c->state = 0; return -2; }
+            if (fl & NET_TCP_SYN) continue;                 /* a stale SYN-ACK */
+            if (seq != c->rcv_nxt) {
+                /* out of order, or a retransmission of what we already have */
+                net_tcp_emit(ni, c, NET_TCP_ACK, c->snd_nxt, 0, 0);
+                continue;
+            }
+            c->rcv_nxt += (unsigned long)n;
+            if (fl & NET_TCP_FIN) c->rcv_nxt += 1;
+            net_tcp_emit(ni, c, NET_TCP_ACK, c->snd_nxt, 0, 0);
+            if (fl & NET_TCP_FIN) c->state = 3;
+            if (n > 0) {
+                c->rx_len = n;
+                c->rx_pos = 0;
+                got = 1;
+                break;
+            }
+            if (c->state == 3) return -1;
+        }
+        if (!got) return 0;
+    }
+}
+
+static __attribute__((unused)) void net_tcp_close(net_if *ni, net_conn *c)
+{
+    if (c->state == 2) {
+        net_tcp_emit(ni, c, NET_TCP_FIN | NET_TCP_ACK, c->snd_nxt, 0, 0);
+        c->snd_nxt += 1;
+    }
+    c->state = 0;
+}
+
+/* Does this look like a dotted quad?  `--http 10.0.2.2` needs no resolver. */
+static __attribute__((unused)) int net_parse_ip(const char *s, net_ip *out)
+{
+    int part = 0;
+    unsigned char v[4];
+    int seen = 0;
+    net_zero(v, 4);
+    for (const char *p = s; ; p++) {
+        if (*p >= '0' && *p <= '9') {
+            int d = *p - '0';
+            if (seen > 2) return -1;
+            v[part] = (unsigned char)(v[part] * 10 + d);
+            seen++;
+        } else if (*p == '.' && seen) {
+            if (part >= 3) return -1;
+            part++;
+            seen = 0;
+        } else if (*p == 0 && part == 3 && seen) {
+            break;
+        } else {
+            return -1;
+        }
+    }
+    net_copy(out->b, v, 4);
+    return 0;
+}
+
+/* GET /path from `host` (a name or a dotted quad) and collect the answer.
+ * Returns the number of bytes collected (>= 0), or -1 when the connection
+ * never opened.  The status line is left at the front of `out`. */
+static __attribute__((unused)) int net_http_get(net_if *ni, const char *host, const char *path,
+                                               net_ip dns, char *out, int maxout,
+                                               unsigned long max_ticks)
+{
+    net_ip server;
+    net_conn c;
+    if (!ni || !host || !out || maxout < 16) return -1;
+    if (net_parse_ip(host, &server) != 0) {
+        if (net_ip_eq(dns, net_make_ip(0, 0, 0, 0))) return -1;
+        if (net_dns(ni, dns, host, &server, 110) != 0) return -1;
+    }
+    if (net_tcp_open(ni, server, 80, &c, max_ticks ? max_ticks : 110) != 0) return -1;
+    if (!path || !*path) path = "/";
+    char req[256];
+    int rl = 0;
+    const char *part = "GET ";
+    while (*part) req[rl++] = *part++;
+    for (const char *p = path; *p && rl < 120; p++) req[rl++] = *p;
+    part = " HTTP/1.0\r\nHost: ";
+    while (*part && rl < 180) req[rl++] = *part++;
+    for (const char *p = host; *p && rl < 220; p++) req[rl++] = *p;
+    part = "\r\nUser-Agent: UEFI-DOS\r\nConnection: close\r\n\r\n";
+    while (*part && rl < (int)sizeof(req)) req[rl++] = *part++;
+    if (net_tcp_send(ni, &c, req, rl) < 0) {
+        net_tcp_close(ni, &c);
+        return -1;
+    }
+    int total = 0;
+    int idle = 0;
+    while (total < maxout - 1) {
+        int n = net_tcp_recv(ni, &c, out + total, maxout - 1 - total, 6);
+        if (n > 0) {
+            total += n;
+            idle = 0;
+            if (total >= maxout - 1) break;
+            continue;
+        }
+        if (n < 0) break;                                   /* closed or reset */
+        if (++idle >= 3) break;                             /* nothing more coming */
+    }
+    out[total] = 0;
+    net_tcp_close(ni, &c);
+    return total;
+}
+
 #endif
