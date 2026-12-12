@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.21.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.22.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8070,3 +8070,34 @@ virtual LAN cannot produce -- which proves the frame travelled through
 Regression evidence for this document: Windows 2.10 still reaches its desktop
 with the card present (frame rendered and inspected, pointer at 320,100),
 Windows 2.03 unchanged, `--itest` 96 passed / 0 failed.
+
+## Round 84 -- the network test learns the LAN instead of assuming it (1.22.0)
+
+Again not a Windows round.  1.22.0 closes the gap that 1.21.0 exposed: the
+harness wire executed the firmware-NIC path, but every test that used it still
+had an address baked in (`NETPROBE` pings 10.0.2.2, `NETWIRE` prints whatever it
+is offered).  Neither can be pointed at a real LAN and neither proves much.
+
+`NETBOOT.EXE` (+ `NETBOOT32.EXE`) asks the LAN instead: `svc->net_mac` for the
+card's own address (new `DOSAPI_VERSION` 0x0104 -- an invented MAC passes against
+the emulated card, which accepts any source, and fails on real silicon, where the
+server answers the `chaddr` it was given and the NIC drops replies addressed to
+somebody else), then DHCP DISCOVER/OFFER, then ARP for the router from the lease,
+then an ICMP echo to it.  Eight checks.  On the virtual LAN it reports
+10.0.2.15/24 via 10.0.2.2, on the harness wire 192.168.1.50/24 via 192.168.1.1,
+and on a home router whatever that router hands out -- one binary, three media,
+no address in common.
+
+The harness wire grew ARP and ICMP answers to go with its DHCP server
+(`h_wire_respond()` in `src/host/host_plat.c`), and doing so found a real
+liveness bug: `nic_wire_poll()` throttles wire polling to once per millisecond,
+so a native client that calls `net_recv()` in a tight loop spends its whole poll
+budget inside one millisecond and the reply that arrives later is never fetched.
+`NETBOOT` failed at ARP with `tx 2, rx 1`.  Fixed with `WIRE_SKIP_EVERY 8` (a
+repeat inside the same millisecond is skipped at most seven times), and the test
+now prints the poll count that would have shown it.
+
+Regression evidence for this document: Windows 2.10 still reaches its desktop
+(frames dumped, 672015-byte desktop frames), Windows 2.03 unchanged, `--itest`
+96 passed / 0 failed, `NETPROBE` 6 ok, `NET16` 2 of 2, `NETBOOT` 8 ok on both the
+virtual LAN and the wire.

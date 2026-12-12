@@ -60,7 +60,13 @@ if (Test-Path $Gxx) {
     $cxxtargets = @(
         @{ name = 'CPP11.EXE'; machine = '-m64'; src = 'sdk/examples/cpp11.cpp' },
         @{ name = 'CPP1132.EXE'; machine = '-m32'; src = 'sdk/examples/cpp11.cpp' },
-        @{ name = 'NETPROBE.EXE'; machine = '-m64'; src = 'sdk/examples/netprobe.cpp' }
+        @{ name = 'NETPROBE.EXE'; machine = '-m64'; src = 'sdk/examples/netprobe.cpp' },
+        # NETBOOT learns the LAN instead of assuming it (DHCP -> ARP -> ICMP), so
+        # it is the network test that also passes on a real cable.  32-bit build
+        # included: the DHCP code is plain arithmetic and a long is 32 bits in
+        # both, so the two binaries must agree on the wire.
+        @{ name = 'NETBOOT.EXE'; machine = '-m64'; src = 'sdk/examples/netboot.cpp' },
+        @{ name = 'NETBOOT32.EXE'; machine = '-m32'; src = 'sdk/examples/netboot.cpp' }
     )
     foreach ($t in $cxxtargets) {
         $out = Join-Path $OutDir $t.name

@@ -47,7 +47,8 @@ foreach ($t in $tools) {
     if (Test-Path $src) { Copy-Item $src "$stage\TOOLS\$t" -Force } else { "MISSING $src" }
 }
 # native 32/64-bit benchmarks and the C++11 feature check (sdk/build_sdk.ps1)
-foreach ($t in @('BENCH64.EXE', 'BENCH32.EXE', 'CPP11.EXE', 'CPP1132.EXE', 'NETPROBE.EXE')) {
+foreach ($t in @('BENCH64.EXE', 'BENCH32.EXE', 'CPP11.EXE', 'CPP1132.EXE', 'NETPROBE.EXE',
+                 'NETBOOT.EXE', 'NETBOOT32.EXE')) {
     $src = "build\sdk\$t"
     if (Test-Path $src) { Copy-Item $src "$stage\TOOLS\$t" -Force } else { "MISSING $src" }
 }
@@ -66,7 +67,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.21.0 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.22.0 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
@@ -80,9 +81,11 @@ WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO   XMSTEST  XMS driver from inside DOS (extended memory, 16-bit side)',
     'ECHO.',
     'ECHO   NET      which medium the network card is on: MAC, link, counters',
+    'ECHO   NETBOOT  DHCP an address, then ARP + ping it -- works on any LAN',
     'ECHO   NETWIRE  DHCP DISCOVER through the card -- proves the real wire',
     'ECHO   NET16    drive the DP8390 registers from a 16-bit DOS program',
     'ECHO   (NETWIRE needs a DHCP server on the LAN; any home router is one)',
+    'ECHO   (NETBOOT is the friendlier one: RUN64 TOOLS\NETBOOT.EXE)',
     'ECHO.',
     'ECHO   TOOLS\   test programs (MOUSETST, CGATEST, VRAM, VESATEST ...)',
     'ECHO   TYPE README.TXT',
@@ -247,6 +250,11 @@ $readme = @(
     '          gets back -- no static IP needed, so on a machine whose',
     '          firmware has a NIC the frame really leaves through it.  NET',
     '          says which medium is live: "virtual LAN" or "physical wire".',
+    '          NETBOOT.EXE is the same question asked from the native side,',
+    '          and it is the network test to run on real hardware: it takes',
+    '          the address DHCP gives it, resolves the router by ARP and pings',
+    '          it -- no 10.0.2.x anywhere, so it cannot pass by accident.  8',
+    '          checks: RUN64 TOOLS\NETBOOT.EXE',
     '  clock   CLOCK measures the platform clock against the firmware own',
     '          Stall() -- if a guest clock ever misbehaves (a benchmark never',
     '          filling its window, a clock applet that sits there), run this',
@@ -369,6 +377,12 @@ $readme = @(
     '                       (10.0.2.0/24, guest .15, gateway .2): resolves the',
     '                       gateway by ARP, pings it, and echoes a UDP datagram',
     '                       off port 7 -- 6 checks, all [ok] with no cable.',
+    '  RUN64 TOOLS\\NETBOOT.EXE   the same card, but it learns the LAN instead',
+    '                       of assuming it: DHCP DISCOVER/OFFER, then ARP for',
+    '                       the router it was told about, then an ICMP echo to',
+    '                       it -- 8 checks.  This is the one to run on real',
+    '                       hardware: nothing is hardcoded, and the report',
+    '                       prints the address, mask, router and DNS it got.',
     '  NET                  card registers, MAC, ring pointers and counters.',
     '  docs\network.md      register map, ring protocol, the INT 7Fh packet',
     '                       driver, and how to bridge it to the firmware SNP.',

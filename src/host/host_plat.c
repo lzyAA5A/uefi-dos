@@ -895,11 +895,13 @@ static int h_wire_rx_head, h_wire_rx_tail;
 static u8  h_wire_last_tx[HWIRE_FRAME];
 static int h_wire_last_tx_len;
 static u8  h_wire_reply[HWIRE_FRAME];
-static unsigned long h_wire_n_tx, h_wire_n_rx, h_wire_n_dhcp;
+static unsigned long h_wire_n_tx, h_wire_n_rx, h_wire_n_dhcp, h_wire_n_arp, h_wire_n_icmp;
 
 int plat_host_wire_tx(void)      { return (int)(h_wire_n_tx & 0x7FFFFFFFul); }
 int plat_host_wire_rx(void)      { return (int)(h_wire_n_rx & 0x7FFFFFFFul); }
 int plat_host_wire_dhcp(void)    { return (int)(h_wire_n_dhcp & 0x7FFFFFFFul); }
+int plat_host_wire_arp(void)     { return (int)(h_wire_n_arp & 0x7FFFFFFFul); }
+int plat_host_wire_icmp(void)    { return (int)(h_wire_n_icmp & 0x7FFFFFFFul); }
 int plat_host_wire_last(const u8 **frame)
 {
     if (frame) *frame = h_wire_last_tx;
@@ -945,6 +947,71 @@ static void h_wire_queue(const u8 *frame, int len)
     h_copy(h_wire_rx[h_wire_rx_tail], frame, len);
     h_wire_rx_len[h_wire_rx_tail] = len;
     h_wire_rx_tail = next;
+}
+
+/* The synthetic wire has one peer: a gateway/server at 192.168.1.1.  It answers
+ * ARP for itself, ICMP echo addressed to itself, and DHCP DISCOVER.  That is
+ * everything NETBOOT asks for, and each answer travels the same
+ * plat_net_send() -> h_wire_queue() -> plat_net_recv() path a UEFI build uses. */
+static int h_wire_arp_reply(const u8 *frame, int len)
+{
+    static const u8 host_ip[4] = { 192, 168, 1, 1 };
+    if (len < 42) return 0;
+    if (h_rd16be(frame + 12) != 0x0806) return 0;
+    const u8 *a = frame + 14;
+    if (h_rd16be(a) != 1 || h_rd16be(a + 2) != 0x0800) return 0;   /* Ethernet/IPv4 */
+    if (a[4] != 6 || a[5] != 4) return 0;
+    if (h_rd16be(a + 6) != 1) return 0;                            /* request */
+    if (a[24] != host_ip[0] || a[25] != host_ip[1] ||
+        a[26] != host_ip[2] || a[27] != host_ip[3]) return 0;      /* asks for us */
+    u8 *r = h_wire_reply;
+    for (int i = 0; i < 60; i++) r[i] = 0;
+    h_copy(r, frame + 6, 6);                    /* dst = the asker */
+    h_copy(r + 6, h_wire_mac, 6);
+    h_wr16be(r + 12, 0x0806);
+    u8 *b = r + 14;
+    h_wr16be(b, 1);
+    h_wr16be(b + 2, 0x0800);
+    b[4] = 6;
+    b[5] = 4;
+    h_wr16be(b + 6, 2);                         /* reply */
+    h_copy(b + 8, h_wire_mac, 6);               /* sha = us */
+    h_copy(b + 14, host_ip, 4);                 /* spa = 192.168.1.1 */
+    h_copy(b + 18, a + 8, 6);                   /* tha = the asker */
+    h_copy(b + 24, a + 14, 4);                  /* tpa = the asker's address */
+    return 60;
+}
+
+/* ICMP echo reply: swap addresses, change the type, fix both checksums. */
+static int h_wire_icmp_reply(const u8 *frame, int len)
+{
+    static const u8 host_ip[4] = { 192, 168, 1, 1 };
+    if (len < 14 + 20 + 8) return 0;
+    if (h_rd16be(frame + 12) != 0x0800) return 0;
+    const u8 *ip = frame + 14;
+    if ((ip[0] >> 4) != 4 || ip[9] != 1) return 0;
+    int ihl = (ip[0] & 0x0F) * 4;
+    if (ihl < 20) return 0;
+    int tot = (int)h_rd16be(ip + 2);
+    if (tot < ihl + 8 || 14 + tot > len) return 0;
+    if (ip[16] != host_ip[0] || ip[17] != host_ip[1] ||
+        ip[18] != host_ip[2] || ip[19] != host_ip[3]) return 0;    /* for us */
+    const u8 *ic = ip + ihl;
+    if (ic[0] != 8) return 0;                                      /* echo request */
+    u8 *r = h_wire_reply;
+    h_copy(r, frame, 14 + tot);
+    h_copy(r, frame + 6, 6);                    /* dst = the asker */
+    h_copy(r + 6, h_wire_mac, 6);
+    u8 *o = r + 14;
+    h_copy(o + 12, ip + 16, 4);                 /* src = us */
+    h_copy(o + 16, ip + 12, 4);                 /* dst = the asker */
+    h_wr16be(o + 10, 0);
+    h_wr16be(o + 10, h_cksum(o, ihl));
+    u8 *ri = o + ihl;
+    ri[0] = 0;                                  /* echo reply */
+    h_wr16be(ri + 2, 0);
+    h_wr16be(ri + 2, h_cksum(ri, tot - ihl));
+    return 14 + tot;
 }
 
 /* Answer a DHCP DISCOVER with an OFFER of 192.168.1.50/24 from 192.168.1.1.
@@ -1013,6 +1080,18 @@ static int h_wire_dhcp_reply(const u8 *frame, int len)
     return 14 + 20 + 8 + ylen;
 }
 
+/* One peer, three protocols: hand the frame to whichever one recognises it. */
+static int h_wire_respond(const u8 *frame, int len)
+{
+    int r = h_wire_arp_reply(frame, len);
+    if (r > 0) { h_wire_n_arp++; return r; }
+    r = h_wire_icmp_reply(frame, len);
+    if (r > 0) { h_wire_n_icmp++; return r; }
+    r = h_wire_dhcp_reply(frame, len);
+    if (r > 0) { h_wire_n_dhcp++; return r; }
+    return 0;
+}
+
 int plat_net_present(void) { return h_wire_env(); }
 int plat_net_link(void)    { return h_wire_env(); }
 int plat_net_mac(u8 *mac6)
@@ -1029,11 +1108,9 @@ int plat_net_send(const void *frame, int len)
     h_copy(h_wire_last_tx, f, len);
     h_wire_last_tx_len = len;
     h_wire_n_tx++;
-    int r = h_wire_dhcp_reply(f, len);
-    if (r > 0) {
-        h_wire_n_dhcp++;
-        h_wire_queue(h_wire_reply, r);       /* the "wire" answers the DISCOVER */
-    }
+    int r = h_wire_respond(f, len);
+    if (r > 0)
+        h_wire_queue(h_wire_reply, r);       /* the "wire" answers on the spot */
     return 0;
 }
 int plat_net_recv(void *buf, int max)

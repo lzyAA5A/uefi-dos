@@ -257,6 +257,12 @@ static u16 dapi_net_reset(void)
     return 0;
 }
 
+/* 1.04: the card's real MAC (the firmware's address on a wired build). */
+static u16 dapi_net_mac(void *mac)
+{
+    return nic_packet_mac((u8 *)mac) == 0 ? 0 : 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* table                                                               */
 /* ------------------------------------------------------------------ */
@@ -293,7 +299,8 @@ const dosapi_services g_dosapi = {
     dapi_net_send,
     dapi_net_recv,
     dapi_net_info,
-    dapi_net_reset
+    dapi_net_reset,
+    dapi_net_mac
 };
 
 const dosapi_exports g_dosapi_exports = {

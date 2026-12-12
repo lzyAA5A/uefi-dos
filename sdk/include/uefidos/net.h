@@ -137,9 +137,12 @@ static __attribute__((unused)) int net_ip_eq(net_ip a, net_ip b)
 }
 
 /* ---- probe ------------------------------------------------------------- */
-/* Reads the card's MAC through a NULL-length send-free path: the first counters
- * call also resets a card that has never been touched.  Returns 0 when the
- * service table offers net_* at all. */
+/* Asks the card who it is (DOS API 1.04, `net_mac`) and records the address a
+ * program wants to use.  Before 1.04 the MAC is not reachable from a native
+ * program, so a locally-administered constant is used -- that works against the
+ * emulated card, which accepts any source address, but on real silicon the peer
+ * answers the address from the request and the NIC drops frames addressed to
+ * somebody else.  Ask instead of guessing. */
 static __attribute__((unused)) int net_probe(net_if *ni, net_ip me)
 {
     net_zero(ni, (int)sizeof(*ni));
@@ -148,21 +151,147 @@ static __attribute__((unused)) int net_probe(net_if *ni, net_ip me)
     ni->ident = 0x4D4F;
     ni->seq = 0;
     ni->sport = 40000;
-    /* MAC: the card's address is not exposed through the frame API, so ask the
-     * INT 7Fh probe only when running as a 16-bit guest.  A native program uses
-     * a fixed locally-administered address derived from nothing -- the emulated
-     * card accepts any source MAC. */
     ni->mac[0] = 0x52;
     ni->mac[1] = 0x54;
     ni->mac[2] = 0x46;
     ni->mac[3] = 0x44;
     ni->mac[4] = 0x4F;
     ni->mac[5] = 0x53;
+    if (g_api->version >= 0x0104u && g_api->svc->net_mac) {
+        unsigned char real[6];
+        if (g_api->svc->net_mac(real) == 0) net_copy(ni->mac, real, 6);
+    }
     if (g_api && g_api->svc->net_info) {
         unsigned short tx, rx, drop, pend;
         g_api->svc->net_info(&tx, &rx, &drop, &pend);
     }
     return 0;
+}
+
+/* The card's MAC only, with no address assumed.  Returns 0 on success. */
+static __attribute__((unused)) int net_card_mac(unsigned char *mac6)
+{
+    net_if ni;
+    if (net_probe(&ni, net_make_ip(0, 0, 0, 0)) != 0) return -1;
+    net_copy(mac6, ni.mac, 6);
+    return 0;
+}
+
+/* ---- DHCP client ------------------------------------------------------- *
+ * A DISCOVER broadcast from 0.0.0.0 to 255.255.255.255, which is the one test
+ * that has to know no address at all -- so it is the test that can be run on a
+ * LAN nobody described to us.  What makes it usable on real hardware is the
+ * MAC from net_probe(): a server answers the address that was in the request. */
+#define NET_DHCP_CLIENT_PORT 68
+#define NET_DHCP_SERVER_PORT 67
+
+/* defined further down, next to the other frame builders */
+static __attribute__((unused)) int net_build_ip(unsigned char *frame, const net_if *ni,
+                                                const unsigned char *dst_mac, net_ip dst,
+                                                unsigned char proto, int payload_len);
+
+typedef struct net_lease {
+    unsigned char xid[4];
+    net_ip yiaddr;              /* the address we were offered */
+    net_ip mask;                /* option 1 */
+    net_ip router;              /* option 3, the next hop to talk to */
+    net_ip dns;                 /* option 6 */
+    net_ip server;              /* option 54 */
+    int have_mask, have_router, have_dns, have_server;
+} net_lease;
+
+static __attribute__((unused)) unsigned long net_ticks(void)
+{
+    if (g_api && g_api->svc->get_ticks) return (unsigned long)g_api->svc->get_ticks();
+    return 0;
+}
+
+/* Parse one frame: is it a DHCP OFFER for our transaction? */
+static __attribute__((unused)) int net_dhcp_offer(const unsigned char *frame, int len,
+                                                 const unsigned char *xid, net_lease *lease)
+{
+    if (len < 14 + 20 + 8 + 240) return -1;
+    if (net_rd16(frame + 12) != 0x0800) return -1;
+    const unsigned char *ip = frame + 14;
+    if ((ip[0] >> 4) != 4 || ip[9] != 17) return -1;
+    int ihl = (ip[0] & 0x0F) * 4;
+    if (ihl < 20) return -1;
+    const unsigned char *u = ip + ihl;
+    if (net_rd16(u) != NET_DHCP_SERVER_PORT || net_rd16(u + 2) != NET_DHCP_CLIENT_PORT) return -1;
+    const unsigned char *b = u + 8;
+    if (b[0] != 2) return -1;                               /* BOOTREPLY only */
+    if (!net_same(b + 4, xid, 4)) return -1;                /* our transaction */
+    if (b[236] != 0x63 || b[237] != 0x82 || b[238] != 0x53 || b[239] != 0x63) return -1;
+    int blen = (int)net_rd16(u + 4) - 8;
+    if (blen > len - 14 - ihl - 8) blen = len - 14 - ihl - 8;
+    int offer = 0;
+    net_copy(lease->yiaddr.b, b + 16, 4);
+    for (int i = 240; i + 1 < blen; ) {
+        int c = b[i];
+        if (c == 255) break;
+        if (c == 0) { i++; continue; }
+        int l = b[i + 1];
+        if (i + 2 + l > blen) break;
+        if (c == 53 && l >= 1 && b[i + 2] == 2) offer = 1;         /* OFFER */
+        else if (c == 1 && l == 4) { net_copy(lease->mask.b, b + i + 2, 4); lease->have_mask = 1; }
+        else if (c == 3 && l >= 4) { net_copy(lease->router.b, b + i + 2, 4); lease->have_router = 1; }
+        else if (c == 6 && l >= 4) { net_copy(lease->dns.b, b + i + 2, 4); lease->have_dns = 1; }
+        else if (c == 54 && l == 4) { net_copy(lease->server.b, b + i + 2, 4); lease->have_server = 1; }
+        i += 2 + l;
+    }
+    return offer ? 0 : -1;
+}
+
+/* Ask for an address, retransmitting a DISCOVER about once a second.
+ * `max_ticks` is in 55 ms BIOS ticks (180 = ~10 s).  Returns 0 on an OFFER. */
+static __attribute__((unused)) int net_dhcp(net_if *ni, net_lease *lease, unsigned long max_ticks)
+{
+    net_frame tx, rx;
+    net_if zero_if;
+    net_ip any = net_make_ip(0, 0, 0, 0);
+    net_ip bcast = net_make_ip(255, 255, 255, 255);
+    unsigned char bmac[6];
+    const int blen = 300;
+
+    if (!g_api || g_api->version < 0x0103u || !g_api->svc->net_send) return -1;
+    net_zero(lease, (int)sizeof(*lease));
+    lease->xid[0] = 0x55; lease->xid[1] = 0x45;             /* "UED1" */
+    lease->xid[2] = 0x44; lease->xid[3] = 0x31;
+    for (int i = 0; i < 6; i++) bmac[i] = 0xFF;
+
+    net_zero(&tx, (int)sizeof(tx));
+    zero_if = *ni;
+    zero_if.ip = any;                                       /* a DISCOVER has no source */
+    int flen = net_build_ip(tx.data, &zero_if, bmac, bcast, 17, 8 + blen);
+    unsigned char *u = tx.data + 34;
+    net_wr16(u, NET_DHCP_CLIENT_PORT);
+    net_wr16(u + 2, NET_DHCP_SERVER_PORT);
+    net_wr16(u + 4, (unsigned short)(8 + blen));
+    net_wr16(u + 6, 0);                                     /* checksum off */
+    unsigned char *b = u + 8;
+    b[0] = 1;                                               /* BOOTREQUEST */
+    b[1] = 1;                                               /* Ethernet */
+    b[2] = 6;                                               /* address length */
+    net_copy(b + 4, lease->xid, 4);
+    b[10] = 0x80;                                           /* broadcast the reply */
+    net_copy(b + 28, ni->mac, 6);                           /* chaddr */
+    b[236] = 0x63; b[237] = 0x82; b[238] = 0x53; b[239] = 0x63;
+    b[240] = 53; b[241] = 1; b[242] = 1;                    /* DHCP DISCOVER */
+    b[243] = 255;                                           /* end of options */
+
+    unsigned long t0 = net_ticks();
+    for (;;) {
+        if (net_send(tx.data, flen) != 0) return -1;
+        unsigned long until = net_ticks() + 18;             /* ~1 s per attempt */
+        for (;;) {
+            int n = net_recv(rx.data, NET_FRAME_MAX);
+            if (n > 0 && net_dhcp_offer(rx.data, n, lease->xid, lease) == 0) return 0;
+            unsigned long now = net_ticks();
+            if (now >= until) break;
+            if (max_ticks && now - t0 >= max_ticks) return -1;
+        }
+        if (max_ticks && net_ticks() - t0 >= max_ticks) return -1;
+    }
 }
 
 /* ---- ARP --------------------------------------------------------------- */

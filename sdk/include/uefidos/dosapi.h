@@ -32,7 +32,8 @@ typedef signed int         i32;
 typedef signed short       i16;
 typedef unsigned long long u64;
 
-#define DOSAPI_VERSION 0x0103u      /* 1.03: net_* (emulated NE2000); 1.02: cpu_info() */
+#define DOSAPI_VERSION 0x0104u      /* 1.04: net_mac(); 1.03: net_* (emulated NE2000);
+                                     * 1.02: cpu_info() */
 
 /* UEFI configuration-table GUID -> dosapi_exports
  * 55454449-2D44-4F53-4150-4900-000000000001 */
@@ -132,6 +133,13 @@ typedef struct dosapi_services {
     u16  (*net_recv)(void *buf, u16 max);
     void (*net_info)(u16 *tx_frames, u16 *rx_frames, u16 *dropped, u16 *pending);
     u16  (*net_reset)(void);
+
+    /* 1.04 (1.22.0): the card's own address.  Copies 6 bytes into `mac` and
+     * returns 0.  A stack that invents a MAC works against the emulated card
+     * (it accepts any source address) and fails on real silicon: the peer
+     * answers the address that was in the request, and the NIC drops a frame
+     * addressed to somebody else.  Ask instead of guessing. */
+    u16  (*net_mac)(void *mac);
 } dosapi_services;
 
 /* What a native app receives as its first argument (and what an EFI

@@ -95,6 +95,7 @@ static const u8 g_host_mac[MAC_SIZE] = {0x52, 0x55, 0x44, 0x4F, 0x53, 0x01};
 static int  g_wire;                  /* 1 = the firmware NIC is the wire */
 static u32  g_wire_poll_ms;          /* plat_ticks_ms() of the last poll */
 static int  g_wire_polled;           /* 1 once g_wire_poll_ms is meaningful */
+static unsigned g_wire_skip;         /* polls skipped inside one millisecond */
 static unsigned long g_wire_tx, g_wire_rx, g_wire_tx_err, g_wire_rx_err;
 static unsigned long g_dhcp_rx;
 static u8   g_wire_buf[1514];
@@ -189,12 +190,25 @@ static void nic_ring_put(const u8 *frame, int len)
 
 /* Move whatever the wire has waiting into the ring.  Throttled to one poll per
  * millisecond: a guest that hammers the data port in a tight loop must not turn
- * every port read into a firmware call. */
+ * every port read into a firmware call.
+ *
+ * The throttle alone deadlocks a fast reader, and that cost a debugging round:
+ * a native client that calls net_recv() in a tight loop can burn its whole poll
+ * budget (64 calls) inside a single millisecond, so the millisecond stamp never
+ * changes and the wire is never touched again -- DHCP's reply arrived because
+ * the DISCOVER itself took long enough, and the ARP reply that followed 3 ms
+ * later did not.  So a repeat inside the same millisecond is skipped at most
+ * WIRE_SKIP_EVERY-1 times: callers stay cheap, progress stays guaranteed. */
+#define WIRE_SKIP_EVERY 8
+
 static void nic_wire_poll(void)
 {
     if (!g_wire || !g_nic_ready) return;
     u32 now = (u32)plat_ticks_ms();
-    if (g_wire_polled && now == g_wire_poll_ms) return;
+    if (g_wire_polled && now == g_wire_poll_ms) {
+        if (++g_wire_skip < WIRE_SKIP_EVERY) return;
+    }
+    g_wire_skip = 0;
     g_wire_poll_ms = now;
     g_wire_polled = 1;
     for (int i = 0; i < 8; i++) {
@@ -575,6 +589,7 @@ void nic_reset(void)
     g_dma_pos = 0;
     nic_pick_media();                /* virtual LAN or the firmware NIC */
     g_wire_polled = 0;
+    g_wire_skip = 0;
     g_nic_ready = 1;
     for (int i = 0; i < 8; i++) g_mar[i] = 0xFF;
     for (u32 i = 0; i < NIC_MEM_SZ; i++) g_mem[i] = 0;
@@ -759,6 +774,16 @@ void nic_packet_info(unsigned short *tx, unsigned short *rx,
 void nic_packet_reset(void)
 {
     nic_reset();
+}
+
+/* The card's own address -- the firmware's MAC when the card is wired, the
+ * built-in 52:54:46:44:4F:53 otherwise.  nic_pick_media() decides that once. */
+int nic_packet_mac(void *mac)
+{
+    if (!g_nic_ready) nic_reset();
+    if (!mac) return 1;
+    mem_copy(mac, g_par, MAC_SIZE);
+    return 0;
 }
 
 /* ---- shell support ----------------------------------------------------- */

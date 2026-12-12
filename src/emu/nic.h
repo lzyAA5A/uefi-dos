@@ -35,5 +35,8 @@ int nic_packet_recv(void *buf, int max);           /* length, 0 = ring empty */
 void nic_packet_info(unsigned short *tx, unsigned short *rx,
                      unsigned short *dropped, unsigned short *pending);
 void nic_packet_reset(void);
+/* The card's own address (6 bytes; the firmware's MAC on a wired build).
+ * Returns 0 once the card is up, 1 before that. */
+int  nic_packet_mac(void *mac);
 
 #endif

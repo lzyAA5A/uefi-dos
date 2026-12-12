@@ -313,17 +313,107 @@ a fake on the other side before it ships.**  The same trick already existed for
 SMOOTH (`UEFIDOS_SMOOTH` plus `gfx_write_ppm()`), and it is why the smoothing
 work could be checked without a screen.
 
+## `NETBOOT.EXE`: the test that does not assume the LAN (1.22.0)
+
+Everything above answers the same question -- *does the wire work* -- with
+addresses baked in: `NETPROBE` pings 10.0.2.2, `NETWIRE` prints whatever DHCP
+offers it.  On a real machine those numbers mean nothing, so 1.22.0 adds the
+missing piece in the SDK: a **DHCP client**, and a program built on it that
+knows no addresses at all.
+
+`NETBOOT.EXE` (and its 32-bit twin) runs five steps:
+
+```
+[ok]   card reachable through svc->net_*
+       card MAC 52:54:46:44:4F:AA  (from the card)
+[ok]   the card reports its own address
+[ok]   DHCP: DISCOVER -> OFFER
+       address 192.168.1.50  mask 255.255.255.0  router 192.168.1.1  dns 192.168.1.1
+[ok]   the lease carries a usable mask
+[ok]   ARP resolves the next hop
+       192.168.1.1 is at 52:54:46:44:4F:AA
+       echo reply #1 in 8 poll(s), 64 bytes on the wire
+[ok]   ICMP: echo request/reply through the card
+[ok]   frames went out and came back
+[ok]   nothing dropped on the way
+NETBOOT: 8 ok, 0 failed
+```
+
+The same binary on the virtual LAN prints `10.0.2.15 / 255.255.255.0 /
+10.0.2.2`, on the harness wire (`UEFIDOS_WIRE=1`) `192.168.1.50 ... 192.168.1.1`,
+and on a home router whatever that router hands out.  That is the whole point:
+one program, three media, no address in common, and the only way it can pass is
+if a frame really left the card and a frame really came back.
+
+### The MAC had to come from the card (`DOSAPI_VERSION` 1.04)
+
+`net_if` used to invent a MAC (`52:54:46:44:4F:53`) because the frame API never
+exposed one.  Against the emulated card that is harmless -- it accepts any source
+address -- but on real silicon a DHCP server answers the **chaddr** it was given,
+and the NIC then drops a reply addressed to somebody else.  So the service table
+grew one entry, `net_mac(mac)`, and `net_probe()` asks for it when the version is
+`0x0104` or newer.  `sdk/include/uefidos/dosapi.h` and `src/api/dosapi.h` carry
+the same layout, and both must change together.
+
+### `net_dhcp()` and `net_lease`
+
+Header-only, in `sdk/include/uefidos/net.h`, next to the rest of the stack:
+
+* a raw BOOTP `DISCOVER`, Ethernet broadcast, `0.0.0.0 -> 255.255.255.255`,
+  sport 68 / dport 67, `xid` "UED1", `flags = 0x8000`, 300-byte BOOTP body;
+* retransmit about once a second (18 BIOS ticks) until `max_ticks` (180 ≈ 10 s);
+* parse an `OFFER` (option 53 = 2) and the options that matter: 1 mask, 3 router,
+  6 DNS, 54 server;
+* returns a `net_lease`, which the caller then feeds to `net_if.ip` -- after that
+  ARP and ICMP work exactly as they did with a static address.
+
+The virtual LAN's DHCP server (1.20.0) answers this unchanged; that is not a
+coincidence, `NETWIRE.COM` has been sending the same packet from 16-bit code
+since then, and this is the native-side twin of it.
+
+### The harness wire learned ARP and ICMP
+
+`plat_net_send()` in `src/host/host_plat.c` used to answer DHCP only, which was
+enough for `NETWIRE` and not enough for `NETBOOT`.  The synthetic peer at
+192.168.1.1 now answers three protocols: ARP for itself, ICMP echo addressed to
+itself (addresses swapped, both checksums recomputed), and DHCP DISCOVER.  It is
+still one `h_wire_respond()` call per transmitted frame, so an answer is queued
+before the guest asks for it.
+
+### The bug this round found: a poll throttle that could not make progress
+
+`nic_wire_poll()` moves frames from the wire into the ring, and it was throttled
+to one poll per millisecond so a guest hammering the data port does not turn
+every port read into a firmware call.  A native client calling `net_recv()` in a
+tight loop, however, burns its whole poll budget inside *one* millisecond: the
+millisecond stamp never changes, the wire is never touched again, and the reply
+that arrives 3 ms later is never picked up.  `NETBOOT` failed at ARP with
+`tx 2, rx 1` -- the DISCOVER had been slow enough to let time pass, the ARP
+request that followed had not.
+
+The fix is a skip counter, not a bigger timeout:
+`#define WIRE_SKIP_EVERY 8` lets a repeat inside the same millisecond through
+every eighth call.  Callers stay cheap (at most one firmware call per eight
+polls), progress is guaranteed (any 64-poll budget gets 8 real polls), and the
+reply now arrives in `8 poll(s)`.  This is why the shipped test prints the poll
+count: it is the number that would have shown the throttle.
+
+**Lesson:** a time-based throttle on a poll path is a silent liveness bug
+waiting for the first caller that is faster than the clock.  Bound the
+*skipped* work, not just the elapsed time.
+
 ## What is deliberately not done yet
 
-* **Bridging to the real wire.**  The firmware already has `SNP` (raw Ethernet
-  in, raw Ethernet out), which is exactly what this card needs: transmit →
-  `SNP->Transmit`, and pump `SNP->Receive` into `nic_ring_put()`.  Nothing above
-  the card changes.  The host harness has no SNP, so that path can only be
-  tested on real hardware; it is the next round.
-* **DHCP, DNS, TCP.**  The virtual LAN needs none of them (the address is
-  fixed), and a real implementation is a project per protocol.
+* **A DHCP client on the 16-bit side.**  `NETWIRE.COM` sends a DISCOVER and
+  prints the OFFER; it does not adopt the address or keep a lease.  `NETBOOT.EXE`
+  does both, from the native side, but a real-mode TSR-less client would need the
+  same code written twice.
+* **DNS, TCP.**  Name lookup and a byte stream are each a project of their own;
+  the stack is ARP + ICMP echo + UDP by design, and `docs/network.md` would
+  rather be short and true than long and aspirational.
 * **Interrupt-driven operation.**  `IMR` is stored but nothing raises IRQ 5, so
-  a driver that waits for an interrupt will hang.  Polling is the contract.
+  a driver that waits for an interrupt will hang.  Polling is the contract; the
+  `WIRE_SKIP_EVERY` fix above is part of keeping that contract honest.
 * **A Windows network driver.**  2.03/2.10 still open no `.DRV` for the card
   (they never ask for one, see `docs/windows1x.md`), so Windows does not see a
   network.  `mTCP`-style DOS programs and our own SDK can use it today.
@@ -334,5 +424,6 @@ work could be checked without a screen.
 | --- | --- |
 | `NET` | card registers, MAC, ring pointers, counters, last ARP target, last frame head |
 | `RUN64 TOOLS\NETPROBE.EXE` | the six-check network probe, native 32/64-bit (on the USB stick) |
+| `RUN64 TOOLS\NETBOOT.EXE` | DHCP -> ARP -> ICMP with no address assumed: the test for real hardware |
 | `TOOLS\NET16.COM` | the same card from 16-bit DOS: DP8390 registers + `INT 7Fh` |
 | `docs/cpp11.md` | the C++11 side of the same SDK the probe is written in |
