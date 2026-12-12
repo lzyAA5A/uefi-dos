@@ -47,7 +47,7 @@ foreach ($t in $tools) {
     if (Test-Path $src) { Copy-Item $src "$stage\TOOLS\$t" -Force } else { "MISSING $src" }
 }
 # native 32/64-bit benchmarks and the C++11 feature check (sdk/build_sdk.ps1)
-foreach ($t in @('BENCH64.EXE', 'BENCH32.EXE', 'CPP11.EXE', 'CPP1132.EXE')) {
+foreach ($t in @('BENCH64.EXE', 'BENCH32.EXE', 'CPP11.EXE', 'CPP1132.EXE', 'NETPROBE.EXE')) {
     $src = "build\sdk\$t"
     if (Test-Path $src) { Copy-Item $src "$stage\TOOLS\$t" -Force } else { "MISSING $src" }
 }
@@ -66,7 +66,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.17.0 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.18.0 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
@@ -344,6 +344,16 @@ $readme = @(
     '  docs\cpp11.md        the feature matrix, the exact g++ command line, and',
     '                       what is deliberately missing (exceptions, RTTI,',
     '                       iostreams, threads, std::map).',
+    '',
+    'NETWORK -- A CARD IN THE MACHINE, NOT A GUESS',
+    '  RUN64 TOOLS\NETPROBE.EXE  emulated NE2000 (DP8390) at I/O 300h with a',
+    '                       deterministic virtual LAN inside the emulator',
+    '                       (10.0.2.0/24, guest .15, gateway .2): resolves the',
+    '                       gateway by ARP, pings it, and echoes a UDP datagram',
+    '                       off port 7 -- 6 checks, all [ok] with no cable.',
+    '  NET                  card registers, MAC, ring pointers and counters.',
+    '  docs\network.md      register map, ring protocol, the INT 7Fh packet',
+    '                       driver, and how to bridge it to the firmware SNP.',
     '',
     'TYPE B*.TXT prints the file (TYPE accepts wildcards).  Compare two machines',
     'line by line; AUTOBANC total summed rate is a rough single figure.',

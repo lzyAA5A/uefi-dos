@@ -59,7 +59,8 @@ if (Test-Path $Gxx) {
     )
     $cxxtargets = @(
         @{ name = 'CPP11.EXE'; machine = '-m64'; src = 'sdk/examples/cpp11.cpp' },
-        @{ name = 'CPP1132.EXE'; machine = '-m32'; src = 'sdk/examples/cpp11.cpp' }
+        @{ name = 'CPP1132.EXE'; machine = '-m32'; src = 'sdk/examples/cpp11.cpp' },
+        @{ name = 'NETPROBE.EXE'; machine = '-m64'; src = 'sdk/examples/netprobe.cpp' }
     )
     foreach ($t in $cxxtargets) {
         $out = Join-Path $OutDir $t.name

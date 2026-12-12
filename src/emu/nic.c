@@ -1,0 +1,676 @@
+/*
+ * UEFI-DOS -- emulated NE2000 (DP8390) and a deterministic virtual LAN.
+ *
+ * There is no host network underneath: the card is wired to a small virtual
+ * segment, 10.0.2.0/24, with the guest at 10.0.2.15 and the "gateway" at
+ * 10.0.2.2 (the same addressing QEMU's user-mode network uses, so documentation
+ * and packet captures read the same way).  The gateway answers:
+ *
+ *   ARP request for 10.0.2.2      -> ARP reply
+ *   ICMP echo request to .2       -> echo reply (payload preserved)
+ *   UDP datagram to .2 port 7     -> echo of the payload
+ *
+ * That is enough to prove the whole path -- guest stack, packet driver, DP8390
+ * registers, ring buffer, RX interrupt flag -- on any machine with no cabling,
+ * and it cannot depend on whether the firmware's own SNP has a link.  Bridging
+ * the same card to EFI_SIMPLE_NETWORK (raw Ethernet in, raw Ethernet out) is the
+ * next step and needs no change above this layer.
+ *
+ * The guest reaches it two ways:
+ *
+ *   * NE2000 register programming at I/O base 0x300 (page 0 and page 1
+ *     registers, remote DMA through the data port), polling ISR -- no IRQ
+ *     needed, which keeps a buggy guest driver from wedging the timer;
+ *   * INT 7Fh, a packet-driver-style call gate (see the function list below).
+ *
+ * Interrupts are deliberately not used: the packet driver polls, our own stack
+ * polls, and nothing in the emulator's timer path can then be re-entered by a
+ * card interrupt.
+ *
+ * Register model, for anyone comparing against a real NE2000:
+ *   page 0: CR 00 PSTART 01 PSTOP 02 BNRY 03 TPSR 04 TBCR0 05 TBCR1 06 ISR 07
+ *           RSAR0 08 RSAR1 09 RBCR0 0A RBCR1 0B RCR 0C TCR 0D DCR 0E IMR 0F
+ *   page 1: PAR0..5 01..06  CURR 07  MAR0..7 08..0F
+ *   data port 0x310, remote DMA selected by CR bits RD0 (0x08, NIC->host) and
+ *   RD1 (0x10, host->NIC); CR ends at 0x22 (page 0, start) when the count runs
+ *   out, exactly like the silicon.
+ */
+#include "uefidos.h"
+#include "plat.h"
+#include "emu/emu.h"
+#include "emu/nic.h"
+
+#define NIC_BASE   0x300
+#define NIC_MEM    0x4000           /* buffer window: 0x4000..0x7FFF */
+#define NIC_MEM_SZ 0x4000
+#define MAC_SIZE   6
+
+/* CR bits */
+#define CR_STP 0x01
+#define CR_STA 0x02
+#define CR_TXP 0x04
+#define CR_RD0 0x08                 /* remote DMA: NIC -> host */
+#define CR_RD1 0x10                 /* remote DMA: host -> NIC */
+#define CR_PS  0xC0
+#define CR_START 0x22               /* page 0, start, no DMA */
+
+/* ISR bits */
+#define ISR_PRX 0x01
+#define ISR_PTX 0x02
+#define ISR_RXE 0x04
+#define ISR_TXE 0x08
+#define ISR_OVW 0x10
+
+#define VNET_GUEST_IP0 10
+#define VNET_GUEST_IP1 0
+#define VNET_GUEST_IP2 2
+#define VNET_GUEST_IP3 15
+#define VNET_HOST_IP3  2
+
+static u8 g_mem[NIC_MEM_SZ];
+static u8 g_cr, g_pstart, g_pstop, g_bnry, g_tpsr, g_tbcr0, g_tbcr1;
+static u8 g_isr, g_imr, g_rcr, g_tcr, g_dcr = 0x48, g_cur;
+static u8 g_par[MAC_SIZE] = {0x52, 0x54, 0x46, 0x44, 0x4F, 0x53};  /* "RTFDOS" */
+static u8 g_mar[8];
+static u16 g_rsar, g_rbcr;
+static u16 g_dma_pos;
+static int g_dma_dir;               /* 0 idle, 1 NIC->host, 2 host->NIC */
+
+static unsigned long g_tx_frames, g_rx_frames, g_tx_bytes, g_rx_bytes;
+static unsigned long g_arp_rx, g_icmp_rx, g_udp_rx, g_dropped;
+static u8 g_last_tx[32];   /* head of the last frame, for NET diagnostics */
+static u8 g_last_tpa[4];
+static int g_match, g_puts;
+static int g_last_tx_len;
+static int g_nic_ready;
+
+static const u8 g_host_mac[MAC_SIZE] = {0x52, 0x55, 0x44, 0x4F, 0x53, 0x01};
+
+/* ---- helpers ----------------------------------------------------------- */
+/* The NE2000 ring header is little-endian (DP8390 datasheet); every field in
+ * ARP/IPv4/ICMP/UDP on the wire is big-endian.  Two pairs, no ambiguity. */
+static u16 rd16(const u8 *p) { return (u16)(p[0] | ((u16)p[1] << 8)); }
+static u16 rd16be(const u8 *p) { return (u16)(((u16)p[0] << 8) | p[1]); }
+static void wr16be(u8 *p, u16 v)
+{
+    p[0] = (u8)(v >> 8);
+    p[1] = (u8)(v & 0xFF);
+}
+static void wr16(u8 *p, u16 v)
+{
+    p[0] = (u8)(v & 0xFF);
+    p[1] = (u8)(v >> 8);
+}
+
+/* Internet checksum over a buffer (one's complement, big-endian field order). */
+static u16 ip_checksum(const u8 *p, int len)
+{
+    u32 sum = 0;
+    for (int i = 0; i + 1 < len; i += 2) sum += (u32)((p[i] << 8) | p[i + 1]);
+    if (len & 1) sum += (u32)(p[len - 1] << 8);
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (u16)(~sum & 0xFFFF);
+}
+
+
+static void mem_copy(void *dst, const void *src, int n)
+{
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    for (int i = 0; i < n; i++) d[i] = s[i];
+}
+
+/* ---- ring buffer ------------------------------------------------------- */
+static int ring_pages(void)
+{
+    int n = (int)g_pstop - (int)g_pstart;
+    return n > 0 ? n : 1;
+}
+
+static int ring_free_pages(void)
+{
+    int pages = ring_pages();
+    int free = (int)g_bnry - (int)g_cur - 1;
+    while (free < 0) free += pages;
+    return free;
+}
+
+/* Copy one received frame into the ring at CURR and advance CURR.  Layout is
+ * the NE2000 one: 4-byte header (status, next page, length low, length high)
+ * followed by the frame itself. */
+static void nic_ring_put(const u8 *frame, int len)
+{
+    if (!g_nic_ready) { g_dropped++; return; }
+    int total = len + 4;
+    int pages = (total + 255) / 256;
+    if (pages + 1 > ring_free_pages()) {
+        g_isr |= ISR_OVW;           /* ring full: the driver is not keeping up */
+        g_dropped++;
+        return;
+    }
+    u16 at = (u16)(g_cur << 8);
+    int next = (int)g_cur + pages;
+    if (next >= (int)g_pstop) next = (int)g_pstart + (next - (int)g_pstop);
+    if (at + total > NIC_MEM + NIC_MEM_SZ) { g_dropped++; return; }
+    u8 *p = g_mem + (at - NIC_MEM);
+    p[0] = 0x01;                    /* status: packet received, no error */
+    p[1] = (u8)next;
+    wr16(p + 2, (u16)total);   /* DP8390 ring header: little-endian */
+    mem_copy(p + 4, frame, len);
+    g_cur = (u8)next;
+    g_isr |= ISR_PRX;
+    g_rx_frames++;
+    g_rx_bytes += (unsigned long)len;
+}
+
+/* ---- the virtual LAN --------------------------------------------------- */
+static void vnet_send(const u8 *frame, int len)
+{
+    g_last_tx_len = len;
+    for (int i = 0; i < 32 && i < len; i++) g_last_tx[i] = frame[i];
+    if (len < 42) return;                       /* pad short frames */
+    if (len > 1514) return;
+
+    u16 type = rd16be(frame + 12);
+    u8 reply[1514];
+    int rlen = 0;
+
+    if (type == 0x0806 && len >= 42) {           /* ARP */
+        const u8 *a = frame + 14;
+        u16 op = rd16be(a + 6);
+        u16 proto = rd16be(a + 2);
+        if (op == 1 && proto == 0x0800 && a[4] == 6 && a[5] == 4) {
+            const u8 *tpa = a + 24;
+            g_arp_rx++;
+            for (int k = 0; k < 4; k++) g_last_tpa[k] = tpa[k];
+            if (tpa[0] == VNET_GUEST_IP0 && tpa[1] == VNET_GUEST_IP1 &&
+                tpa[2] == VNET_GUEST_IP2 && tpa[3] == VNET_HOST_IP3) {
+                mem_copy(reply, frame, 12);
+                mem_copy(reply, g_host_mac, 6);          /* dst = host */
+                mem_copy(reply + 6, g_par, 6);           /* src = guest */
+                wr16be(reply + 12, 0x0806);
+                u8 *r = reply + 14;
+                wr16be(r, 1);                            /* Ethernet */
+                wr16be(r + 2, 0x0800);                   /* IPv4 */
+                r[4] = 6;
+                r[5] = 4;
+                wr16be(r + 6, 2);                        /* reply */
+                mem_copy(r + 8, g_host_mac, 6);          /* sender MAC */
+                mem_copy(r + 14, tpa, 4);                /* sender IP = host */
+                mem_copy(r + 18, a + 8, 6);              /* target MAC = guest */
+                mem_copy(r + 24, a + 14, 4);             /* target IP = guest */
+                rlen = 42;
+                g_match++;
+            }
+        }
+    } else if (type == 0x0800 && len >= 34) {     /* IPv4 */
+        const u8 *ip = frame + 14;
+        int ihl = (ip[0] & 0x0F) * 4;
+        int tot = (int)rd16be(ip + 2);
+        if (ihl >= 20 && tot >= ihl && 14 + tot <= len) {
+            u8 proto = ip[9];
+            const u8 *dst = ip + 16;
+            int to_host = (dst[0] == VNET_GUEST_IP0 && dst[1] == VNET_GUEST_IP1 &&
+                           dst[2] == VNET_GUEST_IP2 && dst[3] == VNET_HOST_IP3);
+            if (proto == 1 && to_host && tot >= ihl + 8) {   /* ICMP */
+                const u8 *icmp = ip + ihl;
+                g_icmp_rx++;
+                if (icmp[0] == 8) {                          /* echo request */
+                    mem_copy(reply, g_host_mac, 6);
+                    mem_copy(reply + 6, g_par, 6);
+                    wr16be(reply + 12, 0x0800);
+                    u8 *o = reply + 14;
+                    mem_copy(o, ip, tot);
+                    mem_copy(o + 16, ip + 12, 4);            /* src = old dst */
+                    mem_copy(o + 12, ip + 16, 4);            /* dst = our IP */
+                    o[8] = 64;                               /* TTL */
+                    wr16be(o + 10, 0);                       /* checksum */
+                    wr16be(o + 10, ip_checksum(o, ihl));
+                    u8 *oc = o + ihl;
+                    oc[0] = 0;                               /* echo reply */
+                    wr16be(oc + 2, 0);
+                    wr16be(oc + 2, ip_checksum(oc, tot - ihl));
+                    rlen = 14 + tot;
+                }
+            } else if (proto == 17 && to_host && tot >= ihl + 8) {  /* UDP */
+                const u8 *udp = ip + ihl;
+                u16 dport = rd16be(udp + 2);
+                g_udp_rx++;
+                if (dport == 7) {                            /* echo service */
+                    mem_copy(reply, g_host_mac, 6);
+                    mem_copy(reply + 6, g_par, 6);
+                    wr16be(reply + 12, 0x0800);
+                    u8 *o = reply + 14;
+                    mem_copy(o, ip, tot);
+                    mem_copy(o + 16, ip + 12, 4);
+                    mem_copy(o + 12, ip + 16, 4);
+                    o[8] = 64;
+                    wr16be(o + 10, 0);
+                    wr16be(o + 10, ip_checksum(o, ihl));
+                    u8 *ou = o + ihl;
+                    u16 sport = rd16be(ou);
+                    wr16be(ou, dport);
+                    wr16be(ou + 2, sport);
+                    wr16be(ou + 6, 0);                       /* UDP checksum off */
+                    rlen = 14 + tot;
+                }
+            }
+        }
+    }
+    if (rlen > 0 && rlen < 60) rlen = 60;            /* minimum frame */
+    if (rlen > 0) {
+        g_puts++;
+        nic_ring_put(reply, rlen);
+    }
+}
+
+/* ---- NE2000 I/O -------------------------------------------------------- */
+static void nic_dma_finish(void)
+{
+    g_dma_dir = 0;
+    g_dma_pos = 0;
+    g_rbcr = 0;
+    g_cr = (u8)((g_cr & CR_PS) | CR_START);
+}
+
+static void nic_do_transmit(void)
+{
+    int len = (int)g_tbcr0 | ((int)g_tbcr1 << 8);
+    u16 at = (u16)(g_tpsr << 8);
+    if (len < 14 || len > 1514 || at < NIC_MEM || at + len > NIC_MEM + NIC_MEM_SZ) {
+        g_isr |= ISR_TXE;
+        g_cr = (u8)((g_cr & CR_PS) | CR_START);
+        return;
+    }
+    const u8 *frame = g_mem + (at - NIC_MEM);
+    vnet_send(frame, len);
+    g_tx_frames++;
+    g_tx_bytes += (unsigned long)len;
+    g_isr |= ISR_PTX;
+    g_cr = (u8)((g_cr & CR_PS) | CR_START);
+}
+
+static u8 nic_read_reg(u16 off)
+{
+    int page = (g_cr & CR_PS) >> 6;
+    if (page == 0) {
+        switch (off) {
+        case 0x00: return g_cr;
+        case 0x01: return g_pstart;
+        case 0x02: return g_pstop;
+        case 0x03: return g_bnry;
+        case 0x04: return g_tpsr;
+        case 0x05: return g_tbcr0;
+        case 0x06: return g_tbcr1;
+        case 0x07: return g_isr;        /* reading clears the flags */
+        case 0x08: return (u8)(g_rsar & 0xFF);
+        case 0x09: return (u8)(g_rsar >> 8);
+        case 0x0A: return (u8)(g_rbcr & 0xFF);
+        case 0x0B: return (u8)(g_rbcr >> 8);
+        case 0x0C: return g_rcr;
+        case 0x0D: return g_tcr;
+        case 0x0E: return g_dcr;
+        case 0x0F: return g_imr;
+        default:   return 0;
+        }
+    }
+    if (page == 1) {
+        if (off >= 0x01 && off <= 0x06) return g_par[off - 1];
+        if (off == 0x07) return g_cur;
+        if (off >= 0x08) return g_mar[off - 8];
+        if (off == 0x00) return g_cr;
+    }
+    return 0;
+}
+
+static void nic_write_reg(u16 off, u8 v)
+{
+    int page = (g_cr & CR_PS) >> 6;
+    if (off == 0x00) {
+        u8 old = g_cr;
+        g_cr = v;
+        /* a transmit request is a command, not a state */
+        if ((v & CR_TXP) && (v & CR_STA)) nic_do_transmit();
+        if ((v & CR_RD0) && !(old & CR_RD0)) {
+            g_dma_dir = 1;
+            g_dma_pos = 0;
+        } else if ((v & CR_RD1) && !(old & CR_RD1)) {
+            g_dma_dir = 2;
+            g_dma_pos = 0;
+        } else if (!(v & (CR_RD0 | CR_RD1)) && (old & (CR_RD0 | CR_RD1))) {
+            g_dma_dir = 0;
+        }
+        return;
+    }
+    if (page == 0) {
+        switch (off) {
+        case 0x01: g_pstart = v; break;
+        case 0x02: g_pstop = v; break;
+        case 0x03: g_bnry = v; break;
+        case 0x04: g_tpsr = v; break;
+        case 0x05: g_tbcr0 = v; break;
+        case 0x06: g_tbcr1 = v; break;
+        case 0x07: g_isr &= (u8)~v; break;         /* write 1 to clear */
+        case 0x08: g_rsar = (u16)((g_rsar & 0xFF00) | v); break;
+        case 0x09: g_rsar = (u16)((g_rsar & 0x00FF) | ((u16)v << 8)); break;
+        case 0x0A: g_rbcr = (u16)((g_rbcr & 0xFF00) | v); g_dma_pos = 0; break;
+        case 0x0B: g_rbcr = (u16)((g_rbcr & 0x00FF) | ((u16)v << 8)); g_dma_pos = 0; break;
+        case 0x0C: g_rcr = v; break;
+        case 0x0D: g_tcr = v; break;
+        case 0x0E: g_dcr = v; break;
+        case 0x0F: g_imr = v; break;
+        default: break;
+        }
+        return;
+    }
+    if (page == 1) {
+        if (off >= 0x01 && off <= 0x06) g_par[off - 1] = v;
+        else if (off == 0x07) g_cur = v;
+        else if (off >= 0x08) g_mar[off - 8] = v;
+    }
+}
+
+/* One byte through the data port in whichever direction the CR selected. */
+static u8 nic_dma_byte(u8 host_byte, int is_write, int *handled)
+{
+    *handled = 1;
+    if (g_dma_dir == 1 && !is_write) {          /* NIC -> host */
+        u8 v = 0;
+        u16 off = (u16)(g_rsar + g_dma_pos);
+        if (off >= NIC_MEM && off < NIC_MEM + NIC_MEM_SZ) v = g_mem[off - NIC_MEM];
+        g_dma_pos++;
+        if (g_dma_pos >= g_rbcr) nic_dma_finish();
+        return v;
+    }
+    if (g_dma_dir == 2 && is_write) {           /* host -> NIC */
+        u16 off = (u16)(g_rsar + g_dma_pos);
+        if (off >= NIC_MEM && off < NIC_MEM + NIC_MEM_SZ) g_mem[off - NIC_MEM] = host_byte;
+        g_dma_pos++;
+        if (g_dma_pos >= g_rbcr) {
+            nic_dma_finish();
+            /* a TX programmed before the DMA ran starts when the DMA ends */
+            if ((g_cr & CR_TXP) && (g_cr & CR_STA)) nic_do_transmit();
+        }
+        return host_byte;
+    }
+    return (u8)(is_write ? host_byte : 0xFF);
+}
+
+int nic_present(void)
+{
+    return 1;
+}
+
+void nic_reset(void)
+{
+    g_cr = CR_START;
+    g_pstart = 0x46;
+    g_pstop = 0x80;
+    g_bnry = 0x46;
+    /* A real NE2000 starts with CURR = PSTART+1 and leaves PSTART as the
+     * driver's boundary, so the first received packet lands one page past where
+     * the driver starts reading.  Our own clients (svc->net_recv and the INT 7Fh
+     * driver) are the only readers, so start CURR on PSTART and keep the two
+     * pointers aligned: the first frame appears exactly where the reader looks.
+     * ring_pop() resyncs anyway if a driver programs CURR itself. */
+    g_cur = 0x46;
+    g_tpsr = 0x40;
+    g_tbcr0 = g_tbcr1 = 0;
+    g_isr = 0;
+    g_imr = 0;
+    g_rcr = 0;
+    g_tcr = 0;
+    g_dcr = 0x48;
+    g_rsar = 0;
+    g_rbcr = 0;
+    g_dma_dir = 0;
+    g_dma_pos = 0;
+    g_nic_ready = 1;
+    for (int i = 0; i < 8; i++) g_mar[i] = 0xFF;
+    for (u32 i = 0; i < NIC_MEM_SZ; i++) g_mem[i] = 0;
+    g_tx_frames = g_rx_frames = g_tx_bytes = g_rx_bytes = 0;
+    g_arp_rx = g_icmp_rx = g_udp_rx = g_dropped = 0;
+}
+
+/* Port hooks called from emu_in_port()/emu_out_port().  Return 1 when this
+ * module handled the port. */
+int nic_in_port(u16 port, u16 *out)
+{
+    if (port < NIC_BASE || port > NIC_BASE + 0x1F) return 0;
+    if (!g_nic_ready) nic_reset();
+    u16 off = (u16)(port - NIC_BASE);
+    if (off == 0x10) {
+        int handled = 0;
+        u8 v = nic_dma_byte(0, 0, &handled);
+        *out = v;
+        return 1;
+    }
+    if (off < 0x10) {
+        *out = nic_read_reg(off);
+        return 1;
+    }
+    *out = 0xFF;
+    return 1;
+}
+
+int nic_out_port(u16 port, u16 val)
+{
+    if (port < NIC_BASE || port > NIC_BASE + 0x1F) return 0;
+    if (!g_nic_ready) nic_reset();
+    u16 off = (u16)(port - NIC_BASE);
+    if (off == 0x10) {
+        int handled = 0;
+        nic_dma_byte((u8)val, 1, &handled);
+        return 1;
+    }
+    if (off < 0x10) nic_write_reg(off, (u8)val);
+    return 1;
+}
+
+/* ---- INT 7Fh: packet-driver calls ------------------------------------- *
+ * A deliberately small, documented subset of the FTP/Crynwr interface -- no
+ * handles, no upcalls, no per-handler type registration, because the only
+ * thing on this machine that speaks it is our own stack:
+ *
+ *   AH=00  probe        -> AX=7F01h ("packet driver, version 1"), BX=MAC[0..1],
+ *                          DX=MAC[2..3], SI=MAC[4..5]
+ *   AH=01  reset card   -> AX=0000h
+ *   AH=02  send         -> DS:SI frame, CX length; AX=0000h ok, 0001h error
+ *   AH=03  receive      -> ES:DI buffer, CX max length; AX=length or 0 (none)
+ *   AH=04  counters     -> AX=frames sent, BX=frames received,
+ *                          CX=dropped, DX=1 when the ring holds data
+ *   AH=05  ring state   -> AX=BNRY, BX=CURR, CX=PSTART, DX=PSTOP (diagnostics)
+ */
+static u8 ring_pop(u8 *dst, int max)
+{
+    if (!g_nic_ready || g_bnry == g_cur) return 0;
+    u16 at = (u16)(g_bnry << 8);
+    if (at < NIC_MEM || at + 4 > NIC_MEM + NIC_MEM_SZ) return 0;
+    const u8 *h = g_mem + (at - NIC_MEM);
+    int total = (int)rd16(h + 2);
+    int next = h[1];
+    if (total < 4 || total > 1518 || at + total > NIC_MEM + NIC_MEM_SZ) {
+        /* Not a packet header: a driver that programmed CURR itself can leave
+         * the boundary one page behind the ring.  Resynchronise instead of
+         * walking garbage forever. */
+        g_bnry = g_cur;
+        g_isr &= (u8)~ISR_PRX;
+        return 0;
+    }
+    int len = total - 4;
+    if (len > max) len = max;
+    mem_copy(dst, h + 4, len);
+    g_bnry = (u8)next;
+    if (g_bnry == g_cur) g_isr &= (u8)~ISR_PRX;
+    return (u8)len;
+}
+
+void int7f_handler(Emu *e)
+{
+    u8 fn = (u8)(e->ax >> 8);
+    if (!g_nic_ready) nic_reset();
+    switch (fn) {
+    case 0x00:
+        e->ax = 0x7F01;
+        e->bx = (u16)((g_par[0] << 8) | g_par[1]);
+        e->dx = (u16)((g_par[2] << 8) | g_par[3]);
+        e->si = (u16)((g_par[4] << 8) | g_par[5]);
+        return;
+    case 0x01:
+        nic_reset();
+        e->ax = 0;
+        return;
+    case 0x02: {                        /* send: DS:SI, CX bytes */
+        u8 frame[1514];
+        int len = (int)e->cx;
+        if (len < 14 || len > 1514) { e->ax = 1; return; }
+        for (int i = 0; i < len; i++)
+            frame[i] = emu_rb(e, e->ds, (u16)(e->si + i));
+        e->ax = (u16)(nic_packet_send(frame, len) == 0 ? 0 : 1);
+        return;
+    }
+    case 0x03: {                        /* receive into ES:DI */
+        u8 frame[1514];
+        int max = (int)e->cx;
+        if (max <= 0 || max > 1514) max = 1514;
+        u8 len = ring_pop(frame, max);
+        if (len) {
+            for (int i = 0; i < len; i++) emu_wb(e, e->es, (u16)(e->di + i), frame[i]);
+            e->ax = len;
+        } else {
+            e->ax = 0;
+        }
+        return;
+    }
+    case 0x04: {
+        unsigned short tx, rx, drop, pend;
+        nic_packet_info(&tx, &rx, &drop, &pend);
+        e->ax = tx;
+        e->bx = rx;
+        e->cx = drop;
+        e->dx = pend;
+        return;
+    }
+    case 0x05:
+        e->ax = g_bnry;
+        e->bx = g_cur;
+        e->cx = g_pstart;
+        e->dx = g_pstop;
+        return;
+    default:
+        e->ax = 0xFFFF;
+        return;
+    }
+}
+
+/* ---- frame interface for native programs ------------------------------ */
+int nic_packet_send(const void *frame, int len)
+{
+    if (!g_nic_ready) nic_reset();
+    if (len < 14 || len > 1514) return -1;
+    g_tx_frames++;
+    g_tx_bytes += (unsigned long)len;
+    vnet_send((const u8 *)frame, len);
+    return 0;
+}
+
+int nic_packet_recv(void *buf, int max)
+{
+    if (!g_nic_ready) nic_reset();
+    if (max <= 0) return 0;
+    u8 tmp[1514];
+    if (max > 1514) max = 1514;
+    u8 len = ring_pop(tmp, max);
+    if (!len) return 0;
+    mem_copy(buf, tmp, len);
+    return (int)len;
+}
+
+void nic_packet_info(unsigned short *tx, unsigned short *rx,
+                     unsigned short *dropped, unsigned short *pending)
+{
+    if (!g_nic_ready) nic_reset();
+    if (tx) *tx = (unsigned short)(g_tx_frames & 0xFFFF);
+    if (rx) *rx = (unsigned short)(g_rx_frames & 0xFFFF);
+    if (dropped) *dropped = (unsigned short)(g_dropped & 0xFFFF);
+    if (pending) *pending = (unsigned short)(g_bnry != g_cur ? 1 : 0);
+}
+
+void nic_packet_reset(void)
+{
+    nic_reset();
+}
+
+/* ---- shell support ----------------------------------------------------- */
+static void put_dec(u32 v)
+{
+    char t[12];
+    int n = 0;
+    if (!v) { plat_putc('0'); return; }
+    while (v) { t[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n) plat_putc(t[--n]);
+}
+
+static void put_hex_byte(u8 v)
+{
+    static const char *hex = "0123456789ABCDEF";
+    plat_putc(hex[v >> 4]);
+    plat_putc(hex[v & 0xF]);
+}
+
+void nic_report(void)
+{
+    if (!g_nic_ready) nic_reset();
+    plat_puts("NET: NE2000 (DP8390) at I/O 300h, no IRQ, polling\n");
+    plat_puts("NET: MAC ");
+    for (int i = 0; i < MAC_SIZE; i++) {
+        put_hex_byte(g_par[i]);
+        if (i + 1 < MAC_SIZE) plat_putc(':');
+    }
+    plat_puts("\nNET: virtual LAN 10.0.2.0/24 -- guest .15, gateway .2, echo");
+    plat_puts(" (ARP/ICMP/UDP:7 answer inside the emulator)\n");
+    plat_puts("NET: tx ");
+    put_dec((u32)g_tx_frames);
+    plat_puts(" frames / ");
+    put_dec((u32)g_tx_bytes);
+    plat_puts(" bytes, rx ");
+    put_dec((u32)g_rx_frames);
+    plat_puts(" frames / ");
+    put_dec((u32)g_rx_bytes);
+    plat_puts(" bytes\n");
+    plat_puts("NET: last arp target ");
+    for (int i = 0; i < 4; i++) {
+        put_dec(g_last_tpa[i]);
+        if (i < 3) plat_putc('.');
+    }
+    plat_puts(" answered ");
+    put_dec((u32)g_match);
+    plat_puts(", frames queued for the guest ");
+    put_dec((u32)g_puts);
+    plat_puts("\nNET: seen arp ");
+    put_dec((u32)g_arp_rx);
+    plat_puts(", icmp ");
+    put_dec((u32)g_icmp_rx);
+    plat_puts(", udp ");
+    put_dec((u32)g_udp_rx);
+    plat_puts(", dropped ");
+    put_dec((u32)g_dropped);
+    plat_puts("\n");
+    plat_puts("NET: ring bnry=");
+    put_hex_byte(g_bnry);
+    plat_puts(" cur=");
+    put_hex_byte(g_cur);
+    plat_puts(" pstart=");
+    put_hex_byte(g_pstart);
+    plat_puts(" pstop=");
+    put_hex_byte(g_pstop);
+    plat_puts(", driving svc->net_* and INT 7Fh\n");
+    plat_puts("NET: last tx ");
+    put_dec((u32)g_last_tx_len);
+    plat_puts(" bytes:");
+    for (int i = 0; i < 20; i++) {
+        plat_putc(' ');
+        put_hex_byte(g_last_tx[i]);
+    }
+    plat_puts("\n");
+}

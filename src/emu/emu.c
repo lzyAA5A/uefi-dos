@@ -10,6 +10,7 @@
 #include "uefidos.h"
 #include "emu/emu.h"
 #include "kernel/dos.h"
+#include "emu/nic.h"
 #include "plat.h"
 
 #ifdef UEFIDOS_HOST
@@ -926,6 +927,10 @@ u16 emu_in_port(Emu *e, u16 port)
 {
     g_io_ticks++;
     {
+        u16 nic_val = 0;
+        if (nic_in_port(port, &nic_val)) return nic_val;
+    }
+    {
         int vs = vreg_slot(port);
         if (vs >= 0) g_vreg_in[vs]++;
     }
@@ -1081,6 +1086,7 @@ void emu_out_port(Emu *e, u16 port, u16 val)
         int vs = vreg_slot(port);
         if (vs >= 0) g_vreg_out[vs]++;
     }
+    if (nic_out_port(port, val)) return;
     switch (port) {
     case 0x20:      /* PIC: OCW1 (mask) / OCW3 (read select) / EOI */
         if (val & 0x10) {
@@ -4847,6 +4853,7 @@ static void dos_service_call(Emu *e, int intn)
     else if (intn == 0x31) int31_handler(e);
     else if (intn == 0x33) int33_handler(e);
     else if (intn == 0x60) int60_handler(e);
+    else if (intn == 0x7F) int7f_handler(e);
     else if (intn == 0xE0) int_e0_handler(e);
             else if (intn == 0xE1) int_e1_handler(e);
     else if (intn == 0x20 || intn == 0x27) {
@@ -5810,6 +5817,7 @@ do_int: {
             else if (intn == 0x31) int31_handler(e);
             else if (intn == 0x33) int33_handler(e);
             else if (intn == 0x60) int60_handler(e);
+            else if (intn == 0x7F) int7f_handler(e);
             else if (intn == 0xE0) int_e0_handler(e);
             else if (intn == 0xE1) int_e1_handler(e);
             else {

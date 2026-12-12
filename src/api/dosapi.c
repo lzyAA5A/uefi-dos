@@ -10,6 +10,7 @@
 #include "api/dosapi.h"
 #include "kernel/dos.h"
 #include "emu/emu.h"
+#include "emu/nic.h"
 #include "plat.h"
 
 static u16 err_of(int rc)
@@ -234,6 +235,28 @@ static i32 dapi_cpu_info(u16 *family, u16 *model, u16 *stepping,
     return 0;
 }
 
+/* ---- 1.03: the emulated NE2000 ------------------------------------ */
+static u16 dapi_net_send(const void *frame, u16 len)
+{
+    return (u16)(nic_packet_send(frame, (int)len) == 0 ? 0 : 1);
+}
+
+static u16 dapi_net_recv(void *buf, u16 max)
+{
+    return (u16)nic_packet_recv(buf, (int)max);
+}
+
+static void dapi_net_info(u16 *tx_frames, u16 *rx_frames, u16 *dropped, u16 *pending)
+{
+    nic_packet_info(tx_frames, rx_frames, dropped, pending);
+}
+
+static u16 dapi_net_reset(void)
+{
+    nic_packet_reset();
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* table                                                               */
 /* ------------------------------------------------------------------ */
@@ -266,7 +289,11 @@ const dosapi_services g_dosapi = {
     dapi_mount,
     dapi_unmount,
     dapi_fs_type,
-    dapi_cpu_info
+    dapi_cpu_info,
+    dapi_net_send,
+    dapi_net_recv,
+    dapi_net_info,
+    dapi_net_reset
 };
 
 const dosapi_exports g_dosapi_exports = {

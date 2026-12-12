@@ -22,8 +22,9 @@
 
 #include "uefidos.h"
 
-#define DOSAPI_VERSION 0x0102u      /* 1.02: find_first/find_next long_name, longname(),
-                                     * cpu_info() -- CPU identity and live clock */
+#define DOSAPI_VERSION 0x0103u      /* 1.03: net_send/net_recv/net_info/net_reset --
+                                     * the emulated NE2000.  1.02 added find_first/
+                                     * find_next long_name, longname() and cpu_info(). */
 
 /* UEFI configuration table GUID -> dosapi_exports */
 #define UEFIDOS_API_GUID { 0x55454449u, 0x2D44, 0x4F53, \
@@ -93,6 +94,20 @@ typedef struct dosapi_services {
      * now, read from IA32_PERF_STATUS; either may be 0 when unavailable. */
     i32 (*cpu_info)(u16 *family, u16 *model, u16 *stepping,
                     u32 *base_mhz, u32 *cur_mhz);
+
+    /* 1.03 (1.18.0): the emulated NE2000 card (emu/nic.c).  A native program
+     * gets the same Ethernet frames the INT 7Fh packet driver hands a 16-bit
+     * guest, with no ring bookkeeping of its own:
+     *   net_send(frame, len)      transmit one frame (14..1514 bytes), 0 = ok
+     *   net_recv(buf, max)        pop one received frame, 0 = ring empty
+     *   net_info(tx, rx, drop, pending)
+     *   net_reset()               reinitialise the card and its counters
+     * The card is wired to a virtual LAN (10.0.2.0/24, gateway .2) that answers
+     * ARP, ICMP echo and UDP port 7; see docs/network.md. */
+    u16  (*net_send)(const void *frame, u16 len);
+    u16  (*net_recv)(void *buf, u16 max);
+    void (*net_info)(u16 *tx_frames, u16 *rx_frames, u16 *dropped, u16 *pending);
+    u16  (*net_reset)(void);
 } dosapi_services;
 
 /* What an EFI application finds under UEFIDOS_API_GUID. */

@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.17.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.18.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7929,3 +7929,60 @@ serial path.
 **Verification.**  `CPP11.EXE` 19 ok / 0 failed; `CPP1132.EXE` builds for the
 IA32 firmware; `HELLO64`/`FILET64`/`BENCH64` unchanged; itest 96 passed /
 0 failed.
+
+## Round 80 -- a network card, a virtual LAN, and a C++11 stack on top (1.18.0)
+
+Not a Windows round either: this is the second half of the C++/network request
+that shipped 1.17.0.
+
+**What was built.**  An emulated **NE2000 (DP8390)** at I/O base `0x300`
+(`src/emu/nic.c`), wired to a virtual segment inside the emulator: 10.0.2.0/24,
+guest 10.0.2.15, gateway 10.0.2.2, which answers ARP, ICMP echo and UDP port 7.
+The register model is the real one (page 0 / page 1, remote DMA through the data
+port, the 4-byte ring header with a little-endian length, `CURR`/`BNRY`/`PSTART`/
+`PSTOP`), because writing a fake card teaches nothing about why drivers are
+written the way they are.
+
+**Three ways in.**
+
+* DP8390 register programming -- what a DOS packet driver or mTCP-style stack
+  would do;
+* `INT 7Fh`, a packet-driver-shaped gate (probe / reset / send / receive /
+  counters / ring state) for 16-bit guests;
+* `svc->net_send` / `net_recv` / `net_info` / `net_reset`, appended to the DOS
+  API as version `0x0103` so nothing existing moved.
+
+**Two deviations, both deliberate and documented.**  `CURR` starts equal to
+`PSTART` (on real hardware the first frame lands one page past the reader's
+boundary, which only matters when a foreign driver programs `CURR`; `ring_pop()`
+resynchronises in that case), and no IRQ line exists -- the clients poll, so a
+guest driver that never acknowledges cannot wedge the timer.
+
+**Bugs found while bringing it up**, in the order they bit:
+
+1. The virtual LAN read ARP/IP/UDP fields with the *ring's* little-endian helper.
+   Every field on the wire is big-endian, so `ptype 0x0800` read back as `0x0008`
+   and nothing ever matched.  There are now `rd16`/`wr16` (ring, LE) and
+   `rd16be`/`wr16be` (wire, BE) with a comment saying why both exist.
+2. The IPv4 replies still wrote their ethertype little-endian while the ARP
+   reply had already been fixed -- so ARP worked and ICMP/UDP silently did not.
+3. The guest's ARP request put the target IP where the target MAC belongs
+   (`a+18` instead of `a+24`), so the request asked "who has 0.0.0.0".
+4. `CURR`/`BNRY` started one page apart, so the reader looked at a page the card
+   never wrote.
+
+The lesson worth keeping: three of those four were found by making the shell
+`NET` command print the *head of the last transmitted frame in hex*.  Reading
+`FF FF FF FF FF FF 52 54 46 44 4F 53 08 06 00 01 08 00 06 04` told us in one line
+that the frame was a correct ARP request and the parser was at fault, which is
+much faster than reasoning about the stack.
+
+**Verification.**  `NETPROBE.EXE`: 6 ok / 0 failed (ARP, ICMP echo, UDP echo,
+counters both ways, no drops).  `NET` prints registers and counters.  Windows
+2.10 still reaches its desktop with the card present (frame rendered and
+inspected); 2.03 unchanged (same splash, same halt pattern).  itest 96 passed /
+0 failed.
+
+**Next.**  Bridge the same card to `EFI_SIMPLE_NETWORK` (raw Ethernet in, raw
+Ethernet out) so a real wire becomes reachable -- nothing above `nic.c` has to
+change, which is exactly why the layer was built this way.

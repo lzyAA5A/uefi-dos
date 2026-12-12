@@ -13,6 +13,7 @@
 #include "plat.h"
 #include "api/dosapi.h"
 #include "api/native.h"
+#include "emu/nic.h"
 #define LINE_MAX 128
 
 
@@ -1463,12 +1464,14 @@ static int dispatch(char *line)
         say("  SETVER [prog [x.yy]]: per-program DOS version (SETVER alone lists them)");
         say("  APITEST: native 32/64-bit DOS API demo (prints API-OK)");
         say("  RUN64 <file.exe>: run a native 32/64-bit PE program (sdk/)");
+        say("  NET: emulate NE2000 card state + virtual LAN (INT 7Fh driver)");
         say("External programs: .COM and .EXE files on the current drive.");
         return FAT_OK;
     }
 
     if (ci_equal(cmd, "APITEST")) { cmd_apitest(arg); return FAT_OK; }
     if (ci_equal(cmd, "RUN64")) return cmd_run64(arg);
+    if (ci_equal(cmd, "NET")) { nic_report(); return FAT_OK; }
 
     /* a batch file on disk: DOS runs NAME.BAT when you type NAME (or NAME.BAT).
      * Until now the only batch the shell ever ran was AUTOEXEC.BAT, so a bootable
