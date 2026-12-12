@@ -1227,6 +1227,63 @@ static const char h_tcp_page[] =
     "\r\n"
     "UEFI-DOS harness wire: hello\n";
 
+/* The synthetic wire runs a small web server too, so the browser can be tested
+ * end to end without a cable: HTML, two links, a second page.  The wording says
+ * "harness wire" and the addresses are 192.168.1.x, so a log can never be
+ * mistaken for a real LAN or for the in-emulator one. */
+static const char h_tcp_index[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/html\r\n"
+    "\r\n"
+    "<html><head><title>UEFI-DOS harness wire</title></head><body>\n"
+    "<h1>UEFI-DOS harness wire</h1>\n"
+    "<p>These bytes went through plat_net_send(): the same call the firmware\n"
+    "NIC path makes on a machine with a cable. There is no cable here, which\n"
+    "is exactly what makes it a test.</p>\n"
+    "<p><a href=\"/hello.html\">the hello page</a> or\n"
+    "<a href=\"/about.html\">about this wire</a></p>\n"
+    "</body></html>\n";
+
+static const char h_tcp_hello[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/html\r\n"
+    "\r\n"
+    "<html><head><title>Hello from 192.168.1.1</title></head><body>\n"
+    "<h1>Hello from 192.168.1.1</h1>\n"
+    "<p>A second request over the same wire.</p>\n"
+    "</body></html>\n";
+
+static const char h_tcp_about[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/html\r\n"
+    "\r\n"
+    "<html><head><title>About the harness wire</title></head><body>\n"
+    "<h1>About the harness wire</h1>\n"
+    "<p>UEFIDOS_WIRE=1 makes the host platform behave like a NIC with a link:\n"
+    "it answers ARP, ICMP, DHCP, DNS and this page. Free, and no cable.</p>\n"
+    "</body></html>\n";
+
+static int h_starts_with(const u8 *p, int len, const char *lit)
+{
+    int n = 0;
+    while (lit[n]) n++;
+    if (len < n) return 0;
+    for (int i = 0; i < n; i++) if (p[i] != (u8)lit[i]) return 0;
+    return 1;
+}
+
+static const char *h_wire_pick_page(const u8 *req, int len)
+{
+    for (int i = 0; i < len; i++) {
+        if (req[i] != '/') continue;
+        if (h_starts_with(req + i, len - i, "/hello.html")) return h_tcp_hello;
+        if (h_starts_with(req + i, len - i, "/about.html")) return h_tcp_about;
+        if (i + 1 < len && req[i + 1] == ' ') return h_tcp_index;
+        return h_tcp_page;
+    }
+    return h_tcp_page;
+}
+
 static int h_wire_tcp_reply(const u8 *frame, int len)
 {
     if (h_rd16be(frame + 12) != 0x0800) return 0;
@@ -1259,9 +1316,11 @@ static int h_wire_tcp_reply(const u8 *frame, int len)
         h_tcp.their_seq = seq + (u32)dlen;
         if (!h_tcp.replied) {
             h_tcp.replied = 1;
-            int blen = (int)sizeof(h_tcp_page) - 1;
+            const char *page = h_wire_pick_page(t + hlen, dlen);
+            int blen = 0;
+            while (page[blen]) blen++;
             int r = h_tcp_build(frame, 80, sport, h_tcp.our_seq, h_tcp.their_seq, 0x18,
-                                (const u8 *)h_tcp_page, blen);
+                                (const u8 *)page, blen);
             h_tcp.our_seq += (u32)blen;
             return r;
         }

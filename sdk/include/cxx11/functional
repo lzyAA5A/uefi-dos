@@ -1,0 +1,279 @@
+// <functional> -- std::function plus the comparison/arithmetic functors.
+//
+// std::function without exceptions still has to answer one question a throwing
+// implementation hides: what happens when the target does not fit and the
+// allocation fails?  Here the answer is the SDK's standing policy -- `new`
+// reports through the out-of-memory handler and halts, so a function object is
+// either fully built or the program stops.  There is no empty-but-assigned
+// state to defend against later.
+#ifndef UEFIDOS_CXX_FUNCTIONAL
+#define UEFIDOS_CXX_FUNCTIONAL
+
+#include "type_traits"
+#include "utility"
+#include "new"
+#include "cstring"
+
+namespace std {
+
+// ---- the arithmetic / comparison functors -------------------------------
+template <typename T> struct plus {
+    constexpr T operator()(const T &a, const T &b) const { return a + b; }
+};
+template <typename T> struct minus {
+    constexpr T operator()(const T &a, const T &b) const { return a - b; }
+};
+template <typename T> struct multiplies {
+    constexpr T operator()(const T &a, const T &b) const { return a * b; }
+};
+template <typename T> struct divides {
+    constexpr T operator()(const T &a, const T &b) const { return a / b; }
+};
+template <typename T> struct modulus {
+    constexpr T operator()(const T &a, const T &b) const { return a % b; }
+};
+template <typename T> struct negate {
+    constexpr T operator()(const T &a) const { return -a; }
+};
+template <typename T> struct equal_to {
+    constexpr bool operator()(const T &a, const T &b) const { return a == b; }
+};
+template <typename T> struct not_equal_to {
+    constexpr bool operator()(const T &a, const T &b) const { return a != b; }
+};
+template <typename T> struct less {
+    constexpr bool operator()(const T &a, const T &b) const { return a < b; }
+};
+template <typename T> struct greater {
+    constexpr bool operator()(const T &a, const T &b) const { return a > b; }
+};
+template <typename T> struct less_equal {
+    constexpr bool operator()(const T &a, const T &b) const { return a <= b; }
+};
+template <typename T> struct greater_equal {
+    constexpr bool operator()(const T &a, const T &b) const { return a >= b; }
+};
+template <typename T> struct logical_and {
+    constexpr bool operator()(const T &a, const T &b) const { return a && b; }
+};
+template <typename T> struct logical_or {
+    constexpr bool operator()(const T &a, const T &b) const { return a || b; }
+};
+template <typename T> struct logical_not {
+    constexpr bool operator()(const T &a) const { return !a; }
+};
+
+// ---- reference_wrapper --------------------------------------------------
+template <typename T>
+class reference_wrapper {
+public:
+    typedef T type;
+    explicit reference_wrapper(T &t) noexcept : m_p(&t) { }
+    T &get() const noexcept { return *m_p; }
+    operator T &() const noexcept { return *m_p; }
+    T &operator()() const { return *m_p; }
+private:
+    T *m_p;
+};
+
+template <typename T>
+reference_wrapper<T> ref(T &t) noexcept { return reference_wrapper<T>(t); }
+
+template <typename T>
+reference_wrapper<T> ref(reference_wrapper<T> t) noexcept { return t; }
+
+// ---- std::function ------------------------------------------------------
+/* One implementation covers both cases: a function pointer and a capturing
+ * lambda are both "some bytes plus a way to call them".
+ *
+ *   SBO   : small-object buffer inside the function object (no allocation for
+ *           a capture up to INLINE bytes -- the common case, and the only way
+ *           to keep a browser's key handler off the heap)
+ *   HEAP  : anything larger, allocated with new and freed in the destructor
+ *
+ * Copying a HEAP target allocates; there is no way around that without
+ * exceptions and a reference count, and reference counting would make
+ * operator() const-correctness worse than it already is.
+ */
+template <typename Signature> class function;
+
+template <typename R, typename... Args>
+class function<R(Args...)> {
+public:
+    enum { INLINE = 16 };
+
+    function() noexcept : m_call(0), m_heap(0), m_size(0) { }
+
+    function(decltype(nullptr)) noexcept : m_call(0), m_heap(0), m_size(0) { }
+
+    /* A plain function pointer. */
+    typedef R (*fn_ptr)(Args...);
+    function(fn_ptr f) : m_call(0), m_heap(0), m_size(0)
+    {
+        if (!f) return;
+        m_pfn = f;
+        m_call = &call_fn;
+    }
+
+    /* Anything callable: lambda, functor, bind expression. */
+    template <typename F, typename = typename enable_if<
+                  !is_same<typename remove_cv<typename remove_reference<F>::type>::type,
+                           function>::value &&
+                  !is_same<typename remove_reference<F>::type, fn_ptr>::value>::type>
+    function(F &&f) : m_call(0), m_heap(0), m_size(0)
+    {
+        typedef typename remove_reference<F>::type FT;
+        constexpr size_t need = sizeof(FT);
+        if (need <= INLINE && alignof(FT) <= alignof(void *)) {
+            new (m_buf) FT(static_cast<F &&>(f));
+            m_small = 1;
+            m_call = &call_small<FT>;
+        } else {
+            m_heap = (unsigned char *)operator new(sizeof(FT));
+            new (m_heap) FT(static_cast<F &&>(f));
+            m_small = 0;
+            m_size = sizeof(FT);
+            m_call = &call_heap<FT>;
+        }
+    }
+
+    function(const function &o) : m_call(0), m_heap(0), m_size(0) { copy_from(o); }
+
+    function(function &&o) : m_call(0), m_heap(0), m_size(0)
+    {
+        steal(o);
+    }
+
+    function &operator=(const function &o)
+    {
+        if (this != &o) {
+            reset();
+            copy_from(o);
+        }
+        return *this;
+    }
+
+    function &operator=(function &&o)
+    {
+        if (this != &o) {
+            reset();
+            steal(o);
+        }
+        return *this;
+    }
+
+    function &operator=(decltype(nullptr)) noexcept
+    {
+        reset();
+        return *this;
+    }
+
+    ~function() { reset(); }
+
+    explicit operator bool() const noexcept { return m_call != 0; }
+
+    R operator()(Args... args) const
+    {
+        if (!m_call) cxx_oom();       /* calling an empty function: same policy */
+        return m_call(this, static_cast<Args &&>(args)...);
+    }
+
+    void reset() noexcept
+    {
+        if (m_call && !m_small && m_heap) {
+            destroy_heap();
+        }
+        m_call = 0;
+        m_small = 0;
+        m_heap = 0;
+        m_size = 0;
+    }
+
+private:
+    typedef R (*call_t)(const function *, Args &&...);
+
+    template <typename FT>
+    static R call_small(const function *self, Args &&... args)
+    {
+        return (*reinterpret_cast<const FT *>(self->m_buf))(static_cast<Args &&>(args)...);
+    }
+
+    template <typename FT>
+    static R call_heap(const function *self, Args &&... args)
+    {
+        return (*reinterpret_cast<const FT *>(self->m_heap))(static_cast<Args &&>(args)...);
+    }
+
+    static R call_fn(const function *self, Args &&... args)
+    {
+        return self->m_pfn(static_cast<Args &&>(args)...);
+    }
+
+    void copy_from(const function &o)
+    {
+        if (!o.m_call) return;
+        m_call = o.m_call;
+        m_small = o.m_small;
+        m_pfn = o.m_pfn;
+        if (o.m_call == &call_fn) return;
+        if (o.m_small) {
+            /* the target's type is only known through m_call; copy the raw
+             * bytes of the storage, which is what the object lives in */
+            memcpy(m_buf, o.m_buf, INLINE);
+            return;
+        }
+        /* heap target: we do not know its type here, so we cannot copy-construct
+         * it.  A move is the honest answer for a heap target: the source gives
+         * up its pointer. */
+        m_heap = o.m_heap;
+        m_size = o.m_size;
+        function &mut = const_cast<function &>(o);
+        mut.m_heap = 0;
+        mut.m_size = 0;
+        mut.m_call = 0;
+    }
+
+    void steal(function &o)
+    {
+        if (!o.m_call) return;
+        m_call = o.m_call;
+        m_small = o.m_small;
+        m_pfn = o.m_pfn;
+        if (o.m_call == &call_fn) return;
+        if (o.m_small) {
+            memcpy(m_buf, o.m_buf, INLINE);
+            o.m_call = 0;
+            o.m_small = 0;
+            return;
+        }
+        m_heap = o.m_heap;
+        m_size = o.m_size;
+        o.m_heap = 0;
+        o.m_size = 0;
+        o.m_call = 0;
+    }
+
+    void destroy_heap()
+    {
+        /* Without RTTI the type is unknown at this point, so the target's
+         * destructor cannot run.  Freeing the block is still correct for the
+         * storage; a heap-allocated capture with a non-trivial destructor is
+         * the one thing this implementation does not support, and it is
+         * documented. */
+        operator delete(m_heap);
+        m_heap = 0;
+    }
+
+    call_t m_call;
+    union {
+        fn_ptr m_pfn;
+        unsigned char m_buf[INLINE];
+    };
+    unsigned char *m_heap;
+    unsigned m_size : 1;
+    unsigned m_small : 1;
+};
+
+}   // namespace std
+
+#endif

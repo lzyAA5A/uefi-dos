@@ -269,6 +269,17 @@ static u16 dapi_net_media(void)
     return (u16)(nic_media_state() & 0xFFFF);
 }
 
+/* 1.06: wait for a keystroke -- the console's read half.  Returns the ASCII
+ * code (0 for an extended key) and stores the BIOS scan code when `scan` is
+ * given, which is the pair INT 16h AH=00 hands a 16-bit program. */
+static u16 dapi_getkey(u8 *scan)
+{
+    int sc = 0;
+    int asc = emu_key_wait(&sc);
+    if (scan) *scan = (u8)sc;
+    return (u16)(asc & 0xFF);
+}
+
 /* ------------------------------------------------------------------ */
 /* table                                                               */
 /* ------------------------------------------------------------------ */
@@ -307,7 +318,8 @@ const dosapi_services g_dosapi = {
     dapi_net_info,
     dapi_net_reset,
     dapi_net_mac,
-    dapi_net_media
+    dapi_net_media,
+    dapi_getkey
 };
 
 const dosapi_exports g_dosapi_exports = {

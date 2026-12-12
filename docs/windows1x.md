@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.26.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.27.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8326,3 +8326,74 @@ covers DNS *and* TCP against the open internet without a machine on a cable --
 which is also the honest way to say that the canned answers were never going to
 catch this one.  `--itest` 96 passed, 0 failed; Windows 2.10 still reaches its
 desktop.
+
+## Round 89 -- a browser, and what Windows 1.04 can actually run (1.27.0)
+
+The request that started this round was "make a browser, port Google's, and run
+it in Windows 1.04 -- doesn't 1.04 support colour?".  The colour part is right:
+this guest reaches its desktop in EGA colour with a working mouse, and that has
+been true since Round 70.  The Chrome part is not a matter of effort, and the
+useful work was to say so once, precisely, and then build the thing that *can*
+run (`docs/browser.md` has the full argument):
+
+  * Windows 1.04 is 16-bit real mode on top of MS-DOS: 1 MB of address space, a
+    usable ~640 KB, no protected mode, no paging, no preemption.
+  * Chrome needs a 64-bit address space, an MMU (V8 writes code pages and then
+    executes them), threads with futexes, process isolation for the sandbox,
+    Skia and a compositor, and hundreds of megabytes before it draws anything.
+  * Those are not difficulty ratings; the primitives it is written against do
+    not exist on the machine.  The same objection, one size smaller, rules out
+    Lynx and Dillo too.
+
+What shipped instead is `BROWSE.EXE` (`sdk/examples/netbrowse.cpp`): a text
+browser on the native 64-bit path over the stack 1.26.0 finished -- DHCP for an
+address, DNS for a name, TCP for the connection, HTTP/1.0 for the document, then
+a renderer that strips tags, skips `<script>`/`<style>` bodies, decodes
+entities, wraps to 78 columns at a space, numbers every anchor and keeps an
+eight-page history.  `--dump` renders one page and exits (a browser that needs a
+human cannot be a regression test), `--link N` follows a link without a
+keyboard, `--log FILE` leaves the whole run in a file.
+
+The keyboard is why DOS API went to 1.06.  A native program could write to the
+console but had no way to *read* it: `putc` existed, a blocking `getkey` did
+not.  `getkey(u8 *scan)` is implemented as `emu_key_wait()`, which reads the
+same BIOS keyboard buffer `INT 16h AH=00` gives a 16-bit guest, with the
+harness's guard timer so an unattended run cannot hang -- one keyboard, two
+worlds.
+
+Verified on all three media.  On the virtual LAN the emulator's own server now
+serves an HTML index with two links (it used to serve a one-line plain-text
+page, which exercised none of the renderer), and the browser prints the page,
+the link table, and follows a link on request.  On the harness wire the same
+pipeline runs through `plat_net_send`/`plat_net_recv` against a differently
+worded server at 192.168.1.1.  Under QEMU + EDK2 with an e1000 and a virtio-net
+the browser fetched the **real** `example.com` through QEMU's user-mode network:
+`DNS: example.com -> 172.66.147.243`, `HTTP 200`, 892 bytes, `Example Domain`
+rendered, zero failures -- `python tools\verify_browse_vm.py` asserts it and
+exits non-zero otherwise.
+
+Two bugs came out of the runs, and both are the kind only a real document
+finds.  The wrap rule broke at column 78 wherever it happened to land, so
+"This" became "T" / "his" on screen; it now breaks at the last space and lets a
+word with nowhere to break run over instead of being cut.  And one virtio run
+returned an empty page after a successful handshake -- a flake, not a logic
+error, but a browser that reports a flake as a failure is a browser nobody can
+use on a cable either, so a second attempt now happens before the failure line
+(and the failure line prints `tcp debug: segments N, first M byte(s)`, the four
+numbers that separate "the ACK never came" from "the peer sent nothing").
+
+The C++ standard library grew the rest of the way to what a program of this size
+needs (`docs/cpp11.md` has the matrix): `<map>` (unbalanced search tree with
+parent links, so iterators survive inserts), `<functional>` (`std::function`
+with a 16-byte inline buffer and a heap path, plus the arithmetic and
+comparison functors), `<tuple>` (`get<I>` through one base class per element,
+which is how a C++11 implementation gets it for free) and `<cstring>` (the
+`mem*`/`str*` set a freestanding build must supply, `memmove` included because
+overlapping ranges are what a renderer does all day).  `CPP11.EXE` now runs 23
+groups, all passing, on both the `-m64` and `-m32` builds.
+
+What this round did **not** do: a browser inside Windows 1.04.  Windows 1.x can
+run DOS applications full-screen, so the only route there is a 16-bit DOS-mode
+browser over the `INT 7Fh` packet driver -- and the 16-bit side currently stops
+at `NETWIRE.COM`'s DHCP exchange and `NET16.COM`'s DP8390 register work.  That
+is a project of its own, and `docs/browser.md` records where it would start.

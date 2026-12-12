@@ -32,7 +32,8 @@ typedef signed int         i32;
 typedef signed short       i16;
 typedef unsigned long long u64;
 
-#define DOSAPI_VERSION 0x0105u      /* 1.05: net_media() (where the card is: virtual LAN
+#define DOSAPI_VERSION 0x0106u      /* 1.06: getkey() (read the keyboard);
+                                     * 1.05: net_media() (where the card is: virtual LAN
                                      * or physical wire, link, firmware-NIC stage);
                                      * 1.04: net_mac(); 1.03: net_* (emulated NE2000);
                                      * 1.02: cpu_info() */
@@ -148,6 +149,13 @@ typedef struct dosapi_services {
      * (5 = opened, 2 = no EFI_SIMPLE_NETWORK instance, 1 = host build).
      * net.h wraps this as net_medium()/net_stage_name(). */
     u16  (*net_media)(void);
+
+    /* 1.06 (1.27.0): wait for one keystroke -- the console's read half.
+     * Returns the ASCII code (0 for an extended key such as an arrow) and
+     * writes the BIOS scan code through `scan` when it is not NULL: exactly the
+     * pair INT 16h AH=00 gives a 16-bit program, from the same BIOS buffer.
+     * runtime.h wraps it as rt_getkey()/rt_getkey_scan()/rt_wait_any_key(). */
+    u16  (*getkey)(void *scan);
 } dosapi_services;
 
 /* What a native app receives as its first argument (and what an EFI

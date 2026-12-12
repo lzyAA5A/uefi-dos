@@ -1,0 +1,114 @@
+// <tuple> -- std::tuple, std::get, std::make_tuple, std::tuple_size/_element.
+//
+// The layout is one base class per element (`leaf<I, T>`), which is the way a
+// C++11 implementation gets `get<I>` for free: a reference to the tuple is also
+// a reference to `leaf<I, T>`, so template argument deduction finds the element
+// without any recursion at run time.  It also allows repeated types, which a
+// positional-recursion design handles badly (get<1> of a tuple<int,int> is
+// ambiguous when the index is not part of the type).
+//
+// Deliberately absent: std::tie and std::forward_as_tuple (both need reference
+// members with reference-collapsing arithmetic the SDK's callers do not use),
+// and comparison operators on whole tuples.
+#ifndef UEFIDOS_CXX_TUPLE
+#define UEFIDOS_CXX_TUPLE
+
+#include "type_traits"
+#include "utility"
+#include "cstddef"
+
+namespace std {
+
+// ---- index sequence (C++14 has this in <utility>; C++11 does not) --------
+template <size_t... Is> struct index_seq { };
+
+template <size_t N, size_t... Is>
+struct make_index_seq : make_index_seq<N - 1, N - 1, Is...> { };
+
+template <size_t... Is>
+struct make_index_seq<0, Is...> {
+    typedef index_seq<Is...> type;
+};
+
+// ---- one element ---------------------------------------------------------
+template <size_t I, typename T>
+struct tuple_leaf {
+    T value;
+
+    tuple_leaf() : value() { }
+
+    template <typename U>
+    explicit tuple_leaf(U &&u) : value(static_cast<U &&>(u)) { }
+
+    T &get() noexcept { return value; }
+    const T &get() const noexcept { return value; }
+};
+
+// ---- the tuple -----------------------------------------------------------
+template <typename Seq, typename... Ts>
+class tuple_impl;
+
+template <size_t... Is, typename... Ts>
+class tuple_impl<index_seq<Is...>, Ts...> : public tuple_leaf<Is, Ts>... {
+public:
+    tuple_impl() : tuple_leaf<Is, Ts>()... { }
+
+    template <typename... Us>
+    explicit tuple_impl(Us &&... us)
+        : tuple_leaf<Is, Ts>(static_cast<Us &&>(us))... { }
+};
+
+template <typename... Ts>
+class tuple : public tuple_impl<typename make_index_seq<sizeof...(Ts)>::type, Ts...> {
+    typedef tuple_impl<typename make_index_seq<sizeof...(Ts)>::type, Ts...> base_type;
+public:
+    tuple() : base_type() { }
+
+    template <typename... Us>
+    explicit tuple(Us &&... us) : base_type(static_cast<Us &&>(us)...) { }
+};
+
+// ---- get<T> --------------------------------------------------------------
+/* Deduction against a base class is what makes this work: the argument is a
+ * tuple, the parameter is a leaf, and the compiler finds the leaf the tuple
+ * derives from. */
+template <size_t I, typename T>
+T &get(tuple_leaf<I, T> &leaf) noexcept { return leaf.value; }
+
+template <size_t I, typename T>
+const T &get(const tuple_leaf<I, T> &leaf) noexcept { return leaf.value; }
+
+// ---- traits --------------------------------------------------------------
+template <typename T> struct tuple_size;
+
+template <typename... Ts>
+struct tuple_size<tuple<Ts...>> : integral_constant<size_t, sizeof...(Ts)> { };
+
+template <size_t I, typename T> struct tuple_element;
+
+template <size_t I, typename... Ts>
+struct tuple_element<I, tuple<Ts...>> {
+private:
+    template <size_t K, typename H, typename... R>
+    struct pick {
+        typedef typename pick<K - 1, R...>::type type;
+    };
+    template <typename H, typename... R>
+    struct pick<0, H, R...> {
+        typedef H type;
+    };
+
+public:
+    typedef typename pick<I, Ts...>::type type;
+};
+
+// ---- make_tuple ----------------------------------------------------------
+template <typename... Ts>
+tuple<typename decay<Ts>::type...> make_tuple(Ts &&... ts)
+{
+    return tuple<typename decay<Ts>::type...>(static_cast<Ts &&>(ts)...);
+}
+
+}   // namespace std
+
+#endif

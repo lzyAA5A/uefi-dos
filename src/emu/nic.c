@@ -448,12 +448,74 @@ static int tcp_build(const u8 *frame, u8 *reply, u16 sport, u16 dport,
     return 14 + tot;
 }
 
+/* The canned web site.  It is HTML on purpose: the browser's renderer, its
+ * link list and its "--link N" path are only exercised by a document that has
+ * tags, entities and anchors, and a plain-text hello page exercised none of
+ * them.  There is no Content-Length: in HTTP/1.0 the end of a page is the FIN,
+ * which is exactly what the client already waits for. */
+static const char g_tcp_index[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/html\r\n"
+    "\r\n"
+    "<html><head><title>UEFI-DOS virtual LAN</title></head><body>\n"
+    "<h1>UEFI-DOS virtual LAN</h1>\n"
+    "<p>This page came from the emulated NE2000 ring &mdash; no cable was\n"
+    "involved. Everything above the wire is the same code a real NIC uses.</p>\n"
+    "<p>Try <a href=\"/hello.html\">the hello page</a> or\n"
+    "<a href=\"/about.html\">about this LAN</a>.</p>\n"
+    "<ul><li>DHCP gave the address<li>DNS answered the name\n"
+    "<li>TCP carried the request</ul>\n"
+    "</body></html>\n";
+
+static const char g_tcp_hello[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/html\r\n"
+    "\r\n"
+    "<html><head><title>Hello from 10.0.2.2</title></head><body>\n"
+    "<h1>Hello from 10.0.2.2</h1>\n"
+    "<p>The link worked: a second request, a second connection.</p>\n"
+    "</body></html>\n";
+
+static const char g_tcp_about[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/html\r\n"
+    "\r\n"
+    "<html><head><title>About this LAN</title></head><body>\n"
+    "<h1>About this LAN</h1>\n"
+    "<p>10.0.2.0/24 lives inside the emulator; the gateway is 10.0.2.2.\n"
+    "Remove the USB stick and this page still answers &mdash; that is the\n"
+    "point, and why NETBOOT says which medium it is on.</p>\n"
+    "</body></html>\n";
+
 static const char g_tcp_page[] =
     "HTTP/1.0 200 OK\r\n"
     "Content-Type: text/plain\r\n"
     "Content-Length: 28\r\n"
     "\r\n"
     "UEFI-DOS virtual LAN: hello\n";
+
+/* Which canned document does this request want?  A substring search over the
+ * request bytes is all a three-page server needs. */
+static int vnet_starts(const u8 *p, int len, const char *lit)
+{
+    int n = 0;
+    while (lit[n]) n++;
+    if (len < n) return 0;
+    for (int i = 0; i < n; i++) if (p[i] != (u8)lit[i]) return 0;
+    return 1;
+}
+
+static const char *vnet_pick_page(const u8 *req, int len)
+{
+    for (int i = 0; i < len; i++) {
+        if (req[i] != '/') continue;
+        if (vnet_starts(req + i, len - i, "/hello.html")) return g_tcp_hello;
+        if (vnet_starts(req + i, len - i, "/about.html")) return g_tcp_about;
+        if (i + 1 < len && req[i + 1] == ' ') return g_tcp_index;
+        return g_tcp_page;
+    }
+    return g_tcp_page;
+}
 
 static int vnet_tcp(const u8 *frame, int len, u8 *reply)
 {
@@ -491,10 +553,12 @@ static int vnet_tcp(const u8 *frame, int len, u8 *reply)
         g_tcp_srv.their_seq = seq + (u32)dlen;
         if (!g_tcp_srv.replied) {
             g_tcp_srv.replied = 1;
-            int blen = (int)sizeof(g_tcp_page) - 1;
+            const char *page = vnet_pick_page(t + hlen, dlen);
+            int blen = 0;
+            while (page[blen]) blen++;
             int r = tcp_build(frame, reply, 80, sport, g_tcp_srv.our_seq,
                               g_tcp_srv.their_seq, 0x18 /* PSH|ACK */,
-                              (const u8 *)g_tcp_page, blen);
+                              (const u8 *)page, blen);
             g_tcp_srv.our_seq += (u32)blen;
             return r;
         }

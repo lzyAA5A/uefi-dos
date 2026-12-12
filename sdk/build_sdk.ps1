@@ -66,7 +66,14 @@ if (Test-Path $Gxx) {
         # included: the DHCP code is plain arithmetic and a long is 32 bits in
         # both, so the two binaries must agree on the wire.
         @{ name = 'NETBOOT.EXE'; machine = '-m64'; src = 'sdk/examples/netboot.cpp' },
-        @{ name = 'NETBOOT32.EXE'; machine = '-m32'; src = 'sdk/examples/netboot.cpp' }
+        @{ name = 'NETBOOT32.EXE'; machine = '-m32'; src = 'sdk/examples/netboot.cpp' },
+        # BROWSE is the browser: DHCP -> DNS -> TCP -> HTTP -> rendered text.
+        # It is the first SDK app that needs the keyboard (link numbers, back,
+        # reload), which is why DOS API 1.06 added getkey().  The name is 8.3
+        # on purpose: the FAT12/16 image in the release zip keeps short names
+        # only, and a 9-character "NETBROWSE.EXE" arrived there as NETBRO~1.EXE.
+        @{ name = 'BROWSE.EXE'; machine = '-m64'; src = 'sdk/examples/netbrowse.cpp' },
+        @{ name = 'BROWSE32.EXE'; machine = '-m32'; src = 'sdk/examples/netbrowse.cpp' }
     )
     foreach ($t in $cxxtargets) {
         $out = Join-Path $OutDir $t.name

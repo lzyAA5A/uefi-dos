@@ -1419,9 +1419,13 @@ int emu_kbd_peek(Emu *e)
 static void dump_vram(Emu *e);   /* defined below: screen snapshot on a key wait */
 #endif
 
+/* The DOS API (api/dosapi.c) is reached from inside the emulator loop, but its
+ * functions have no Emu pointer; the keyboard is the one service that needs
+ * one. */
+static Emu *g_emu_cur;
+
 int emu_kbd_get_full(Emu *e, int *scan, int *ascii)
-{
-    long guard = 0;
+{    long guard = 0;
 #ifdef UEFIDOS_HOST
     u32 start = plat_ticks_ms();    /* automated tests must not block forever */
     static long wait_ms = -1;
@@ -1480,6 +1484,18 @@ int emu_kbd_get_full(Emu *e, int *scan, int *ascii)
     }
     (void)guard;
     return 1;
+}
+
+/* DOS API 1.06: the console's read half.  Blocks like INT 16h AH=00 and reports
+ * the same pair (ASCII in the low byte, 0 for an extended key; scan separately)
+ * so a native program and a 16-bit guest see one keyboard. */
+int emu_key_wait(int *scan)
+{
+    int sc = 0, asc = 0;
+    if (!g_emu_cur) return 0;
+    emu_kbd_get_full(g_emu_cur, &sc, &asc);
+    if (scan) *scan = sc;
+    return asc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -6368,6 +6384,7 @@ int emu_init(Emu *e)
     if (!e->mem) return 1;
     memset(e->mem, 0, EMU_RAM_SIZE);
     e->ram_size = EMU_RAM_SIZE;
+    g_emu_cur = e;                     /* for the DOS API: see emu_key_wait() */
     xms_init(UEFIDOS_XMS_MB);          /* sparse: see the pool section above */
     int21_sft_init(e);                 /* the SFT exists before anyone asks */
     emu_dac_reset(e);

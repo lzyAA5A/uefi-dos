@@ -1,0 +1,276 @@
+// <map> -- std::map over the SDK's arena, plus std::multimap-free simplicity.
+//
+// A map is the first container here whose *iterator* has to survive inserts, so
+// this is a real node tree rather than the sorted vector a smaller library
+// would use: an unbalanced binary search tree, in-order iteration through
+// parent links.  Lookup is O(log n) on the balanced case and O(n) on the
+// pathological one -- the honest trade for a freestanding build with no
+// recusion budget to spare.
+//
+// What is deliberately absent: exceptions (a failed allocation halts through
+// the OOM handler), operator[] on a const map, and hint-taking insert.
+#ifndef UEFIDOS_CXX_MAP
+#define UEFIDOS_CXX_MAP
+
+#include "type_traits"
+#include "utility"
+#include "functional"
+#include "new"
+#include "cstddef"
+
+namespace std {
+
+template <typename Key, typename T, typename Compare = less<Key>>
+class map {
+public:
+    typedef Key key_type;
+    typedef T mapped_type;
+    typedef pair<const Key, T> value_type;
+    typedef Compare key_compare;
+    typedef size_t size_type;
+
+private:
+    struct Node {
+        value_type kv;
+        Node *l, *r, *parent;
+        Node(const value_type &v) : kv(v), l(0), r(0), parent(0) { }
+    };
+
+public:
+    class iterator {
+    public:
+        iterator() : m_n(0), m_root(0) { }
+        iterator(Node *n, Node *root) : m_n(n), m_root(root) { }
+
+        value_type &operator*() const { return m_n->kv; }
+        value_type *operator->() const { return &m_n->kv; }
+
+        iterator &operator++()
+        {
+            if (!m_n) return *this;
+            if (m_n->r) {
+                m_n = m_n->r;
+                while (m_n->l) m_n = m_n->l;
+            } else {
+                Node *p = m_n->parent;
+                while (p && m_n == p->r) { m_n = p; p = p->parent; }
+                m_n = p;
+            }
+            return *this;
+        }
+
+        iterator operator++(int) { iterator t = *this; ++*this; return t; }
+
+        bool operator==(const iterator &o) const { return m_n == o.m_n; }
+        bool operator!=(const iterator &o) const { return m_n != o.m_n; }
+
+    private:
+        friend class map;
+        Node *m_n;
+        Node *m_root;
+    };
+
+    class const_iterator {
+    public:
+        const_iterator() : m_n(0) { }
+        explicit const_iterator(const Node *n) : m_n(n) { }
+        const value_type &operator*() const { return m_n->kv; }
+        const value_type *operator->() const { return &m_n->kv; }
+        const_iterator &operator++()
+        {
+            if (!m_n) return *this;
+            if (m_n->r) {
+                m_n = m_n->r;
+                while (m_n->l) m_n = m_n->l;
+            } else {
+                const Node *p = m_n->parent;
+                while (p && m_n == p->r) { m_n = p; p = p->parent; }
+                m_n = p;
+            }
+            return *this;
+        }
+        bool operator==(const const_iterator &o) const { return m_n == o.m_n; }
+        bool operator!=(const const_iterator &o) const { return m_n != o.m_n; }
+    private:
+        const Node *m_n;
+    };
+
+    map() : m_root(0), m_count(0) { }
+    map(const map &o) : m_root(0), m_count(0) { copy_tree(o); }
+    map &operator=(const map &o)
+    {
+        if (this != &o) { clear(); copy_tree(o); }
+        return *this;
+    }
+    ~map() { clear(); }
+
+    iterator begin()
+    {
+        Node *n = m_root;
+        if (!n) return iterator(0, m_root);
+        while (n->l) n = n->l;
+        return iterator(n, m_root);
+    }
+    iterator end() { return iterator(0, m_root); }
+    const_iterator begin() const { return const_iterator(cbegin_node()); }
+    const_iterator end() const { return const_iterator(0); }
+
+    bool empty() const { return m_count == 0; }
+    size_type size() const { return m_count; }
+
+    void clear()
+    {
+        destroy(m_root);
+        m_root = 0;
+        m_count = 0;
+    }
+
+    iterator find(const key_type &k)
+    {
+        Node *n = find_node(k);
+        return iterator(n, m_root);
+    }
+    const_iterator find(const key_type &k) const
+    {
+        return const_iterator(find_node(k));
+    }
+    size_type count(const key_type &k) const { return find_node(k) ? 1 : 0; }
+
+    T &operator[](const key_type &k)
+    {
+        Node *n = find_node(k);
+        if (!n) {
+            pair<iterator, bool> r = insert(value_type(k, T()));
+            return r.first->second;
+        }
+        return n->kv.second;
+    }
+
+    pair<iterator, bool> insert(const value_type &v)
+    {
+        if (!m_root) {
+            m_root = new Node(v);
+            m_count = 1;
+            return pair<iterator, bool>(iterator(m_root, m_root), true);
+        }
+        Node *p = m_root;
+        for (;;) {
+            if (m_cmp(v.first, p->kv.first)) {
+                if (p->l) { p = p->l; continue; }
+                Node *n = new Node(v);
+                n->parent = p;
+                p->l = n;
+                m_count++;
+                return pair<iterator, bool>(iterator(n, m_root), true);
+            }
+            if (m_cmp(p->kv.first, v.first)) {
+                if (p->r) { p = p->r; continue; }
+                Node *n = new Node(v);
+                n->parent = p;
+                p->r = n;
+                m_count++;
+                return pair<iterator, bool>(iterator(n, m_root), true);
+            }
+            return pair<iterator, bool>(iterator(p, m_root), false);
+        }
+    }
+
+    /* Removing a node with two children needs a successor *copy*, which for a
+     * pair<const Key, T> means rebuilding the node: the value_type cannot be
+     * assigned to.  Splice the successor into place instead. */
+    size_type erase(const key_type &k)
+    {
+        Node *n = find_node(k);
+        if (!n) return 0;
+        erase_node(n);
+        return 1;
+    }
+
+    iterator erase(iterator pos)
+    {
+        if (pos.m_n == 0) return end();
+        Node *n = pos.m_n;
+        ++pos;
+        erase_node(n);
+        return pos;
+    }
+
+private:
+    void copy_tree(const map &o)
+    {
+        for (const_iterator it = o.begin(); it != o.end(); ++it) insert(*it);
+    }
+
+    Node *cbegin_node() const
+    {
+        const Node *n = m_root;
+        if (!n) return 0;
+        while (n->l) n = n->l;
+        return const_cast<Node *>(n);
+    }
+
+    Node *find_node(const key_type &k) const
+    {
+        Node *n = m_root;
+        while (n) {
+            if (m_cmp(k, n->kv.first)) { n = n->l; continue; }
+            if (m_cmp(n->kv.first, k)) { n = n->r; continue; }
+            return n;
+        }
+        return 0;
+    }
+
+    void destroy(Node *n)
+    {
+        if (!n) return;
+        destroy(n->l);
+        destroy(n->r);
+        delete n;
+    }
+
+    void splice_out(Node *n)
+    {
+        Node *child = n->l ? n->l : n->r;
+        if (child) child->parent = n->parent;
+        if (!n->parent) {
+            m_root = child;
+        } else if (n == n->parent->l) {
+            n->parent->l = child;
+        } else {
+            n->parent->r = child;
+        }
+    }
+
+    void erase_node(Node *n)
+    {
+        if (!n->l && !n->r) {
+            splice_out(n);
+        } else if (!n->l || !n->r) {
+            splice_out(n);
+        } else {
+            /* successor: leftmost node of the right subtree */
+            Node *s = n->r;
+            while (s->l) s = s->l;
+            /* move s's links to n's position, then take over n's children */
+            splice_out(s);
+            s->l = n->l;
+            if (s->l) s->l->parent = s;
+            s->r = n->r;
+            if (s->r) s->r->parent = s;
+            s->parent = n->parent;
+            if (!n->parent) m_root = s;
+            else if (n == n->parent->l) n->parent->l = s;
+            else n->parent->r = s;
+        }
+        delete n;
+        m_count--;
+    }
+
+    Node *m_root;
+    size_type m_count;
+    Compare m_cmp;
+};
+
+}   // namespace std
+
+#endif

@@ -22,13 +22,13 @@
 
 #include "uefidos.h"
 
-#define DOSAPI_VERSION 0x0105u      /* 1.05: net_media() -- where the card actually is:
-                                     * in-emulator LAN or a physical wire, link state and
-                                     * how far the firmware NIC open got.  1.04 added
-                                     * net_mac() (the card's real address).  1.03 added
-                                     * net_send/net_recv/net_info/net_reset (the emulated
-                                     * NE2000).  1.02 added find_first/find_next
-                                     * long_name, longname() and cpu_info(). */
+#define DOSAPI_VERSION 0x0106u      /* 1.06: getkey() -- a native program can read the
+                                     * keyboard (the console's other half: putc writes,
+                                     * getkey reads).  1.05 added net_media() (which
+                                     * medium the card is on), 1.04 net_mac() (the card's
+                                     * real address), 1.03 the emulated NE2000.
+                                     * 1.02 added find_first/find_next long_name,
+                                     * longname() and cpu_info(). */
 
 /* UEFI configuration table GUID -> dosapi_exports */
 #define UEFIDOS_API_GUID { 0x55454449u, 0x2D44, 0x4F53, \
@@ -131,6 +131,14 @@ typedef struct dosapi_services {
      * proved the emulator, not the cable; this is what lets a guest say which
      * one it is looking at. */
     u16  (*net_media)(void);
+
+    /* 1.06 (1.27.0): wait for one keystroke.  Returns the ASCII code (0 for an
+     * extended key) and writes the BIOS scan code through `scan` (may be NULL).
+     * A native program could write to the screen but not ask a question, which
+     * makes a browser, a pager or any menu impossible: this is the missing half
+     * of the console.  The key comes from the same BIOS buffer INT 16h reads,
+     * so a native app and a 16-bit guest see one keyboard. */
+    u16  (*getkey)(u8 *scan);
 } dosapi_services;
 
 /* What an EFI application finds under UEFIDOS_API_GUID. */

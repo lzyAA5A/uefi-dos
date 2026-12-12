@@ -215,6 +215,7 @@ u16  emu_in_port(Emu *e, u16 port);
 void emu_kbd_pump(Emu *e);
 int  emu_kbd_peek(Emu *e);
 int  emu_kbd_get_full(Emu *e, int *scan, int *ascii);
+int  emu_key_wait(int *scan);      /* DOS API 1.06 getkey(): ASCII back, scan out */
 void emu_out_port(Emu *e, u16 port, u16 val);
 
 int  emu_shell_exec(const char *name, const char *args);

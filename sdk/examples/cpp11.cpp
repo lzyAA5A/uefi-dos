@@ -24,10 +24,18 @@
 #include <utility>
 #include <type_traits>
 #include <initializer_list>
+#include <map>
+#include <functional>
+#include <tuple>
+#include <cstring>
 
 namespace {
 
 int g_pass, g_fail;
+
+/* A plain function the std::function group can wrap, to prove that a real
+ * function pointer and a lambda end up in the same place. */
+int uefidos_cpp11_helper(int v) { return v + 1; }
 
 void say_ok(const char *name, bool ok)
 {
@@ -393,6 +401,103 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
         u::putu((unsigned long)uefidos::cxx11::heap_peak());
         u::newline();
         say_ok("allocator: create/destroy 8 KB vector, heap returns", after == before);
+    }
+
+    // ---- 19. std::map: ordered search tree, iterators, operator[] ----
+    {
+        std::map<std::string, int> ages;
+        ages["alice"] = 30;
+        ages["bob"] = 41;
+        ages["carol"] = 25;
+        bool ok = ages.size() == 3 && ages["bob"] == 41;
+        // in-order iteration is sorted by key, which is the whole contract
+        const char *want[3] = { "alice", "bob", "carol" };
+        int i = 0;
+        for (std::map<std::string, int>::iterator it = ages.begin(); it != ages.end(); ++it) {
+            if (i < 3) ok = ok && (it->first == want[i]);
+            i++;
+        }
+        ok = ok && i == 3;
+        // update, duplicate insert, erase, lookup of a missing key
+        ages["alice"] = 31;
+        ok = ok && ages["alice"] == 31;
+        std::pair<std::map<std::string, int>::iterator, bool> dup =
+            ages.insert(std::pair<const std::string, int>("bob", 99));
+        ok = ok && !dup.second && ages["bob"] == 41;
+        ok = ok && ages.erase("carol") == 1 && ages.size() == 2;
+        ok = ok && ages.find("carol") == ages.end();
+        ok = ok && ages.count("alice") == 1;
+        // a copied map is independent
+        std::map<std::string, int> copy = ages;
+        copy["dave"] = 1;
+        ok = ok && copy.size() == 3 && ages.size() == 2;
+        say_ok("std::map: insert/find/erase/iterate/copy", ok);
+    }
+
+    // ---- 20. std::function: lambdas, captures, function pointers ----
+    {
+        std::function<int(int)> twice = [](int v) { return v * 2; };
+        int bias = 5;
+        std::function<int(int)> plus_bias = [bias](int v) { return v + bias; };
+        std::function<int(int)> big = [](int v) {
+            // a capture too large for the inline buffer: this one is heap
+            long pad[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            (void)pad;
+            return v - 1;
+        };
+        bool ok = twice(21) == 42 && plus_bias(10) == 15 && big(4) == 3;
+        ok = ok && (bool)twice;
+        std::function<int(int)> empty;
+        ok = ok && !empty;
+        std::function<int(int)> moved = std::move(plus_bias);
+        ok = ok && moved(1) == 6;
+        std::function<int(int)> assigned;
+        assigned = twice;
+        ok = ok && assigned(5) == 10;
+        assigned = nullptr;
+        ok = ok && !assigned;
+        std::function<int(int)> fp = &uefidos_cpp11_helper;
+        ok = ok && fp(7) == 8;
+        say_ok("std::function: lambda, capture, heap target, move, assign", ok);
+    }
+
+    // ---- 21. std::tuple: heterogeneous grouping and get<> ----
+    {
+        std::tuple<int, const char *, double> t(7, "seven", 2.5);
+        bool ok = std::get<0>(t) == 7;
+        ok = ok && std::strcmp(std::get<1>(t), "seven") == 0;
+        ok = ok && std::get<2>(t) > 2.4 && std::get<2>(t) < 2.6;
+        std::tuple<int, int, int> made = std::make_tuple(1, 2, 3);
+        ok = ok && std::get<2>(made) == 3;
+        ok = ok && std::tuple_size<std::tuple<int, const char *, double>>::value == 3;
+        std::get<0>(t) = 8;
+        ok = ok && std::get<0>(t) == 8;
+        typedef std::tuple_element<1, std::tuple<int, long>>::type second_t;
+        ok = ok && std::is_same<second_t, long>::value;
+        say_ok("std::tuple: get<>/make_tuple/tuple_size/tuple_element", ok);
+    }
+
+    // ---- 22. <cstring>: the functions a freestanding build must supply ----
+    {
+        char a[16];
+        std::memset(a, 'x', 4);
+        a[4] = 0;
+        bool ok = std::strlen(a) == 4 && std::strcmp(a, "xxxx") == 0;
+        char b[16];
+        std::strcpy(b, "abc");
+        std::strcat(b, "def");
+        ok = ok && std::strcmp(b, "abcdef") == 0 && std::strlen(b) == 6;
+        ok = ok && std::strchr(b, 'c') && std::strrchr(b, 'f') == b + 5;
+        ok = ok && std::strstr(b, "cde") == b + 2 && std::strstr(b, "zzz") == 0;
+        ok = ok && std::strncmp("abcdef", "abcxyz", 3) == 0;
+        char src[8] = "1234567";
+        std::memmove(src + 1, src, 4);          /* overlapping */
+        ok = ok && std::strncmp(src, "11234", 5) == 0;
+        ok = ok && std::memcmp("abc", "abd", 2) == 0;
+        char n[8];
+        std::strncpy(n, "ab", sizeof(n));
+        ok = ok && n[0] == 'a' && n[2] == 0 && n[7] == 0;
+        say_ok("<cstring>: mem*/str* including overlapping memmove", ok);
     }
 
     // ---- summary ----

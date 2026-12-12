@@ -34,6 +34,10 @@ group passed.  Current status on real hardware: **19 ok, 0 failed**.
 | function-local statics | guard variables (`__cxa_guard_acquire/release`), `-fno-threadsafe-statics` |
 | `numeric_limits` / `pair` / `swap` | integer and float limits, `make_pair`, `std::swap` |
 | operator overloading | on standard containers (`"x" + s`, `s == "ab"`) |
+| `std::map` | ordered insert / `find` / `erase` / `operator[]` / in-order iteration / independent copy |
+| `std::function` | lambda, capturing lambda, **heap** target, function pointer, move, assign, empty check |
+| `std::tuple` | `get<I>` (including a repeated type), `make_tuple`, `tuple_size`, `tuple_element` |
+| `<cstring>` | `memcpy` / `memmove` (overlapping) / `memset` / `memcmp` / `strlen` / `strcpy` / `strncpy` / `strcat` / `strcmp` / `strncmp` / `strchr` / `strrchr` / `strstr` |
 | allocator | 4 MB arena, `new`/`delete`/`new[]`/`delete[]`, **0 bytes leaked** after a 8 KB vector is destroyed |
 | `std::algorithm` | `sort` (with and without a comparator), `find`, `count`, `copy`, `fill`, `min`/`max`, `min_element`/`max_element`, `reverse`, `lower_bound` |
 | `std::pair`, `std::index_sequence` | `make_pair`, integer sequences |
@@ -51,8 +55,8 @@ attributes, thread-local *storage class* (single thread), and nested namespaces.
 | exceptions (`try`/`throw`/`catch`) | x86-64 Windows exceptions need SEH tables and `kernel32` unwinding, which UEFI does not have; a real unwinder would be a project of its own | compile with `-fno-exceptions`; use return codes (`dosapi` returns `u16` status) |
 | RTTI (`typeid`, `dynamic_cast`) | needs `type_info` vtables and a runtime; not worth the image size here | `-fno-rtti`; add a virtual `id()`/`kind()` returning an enum |
 | `std::iostream` / `std::cout` | a locale-aware stream library is huge | `uefidos::cxx11::puts()` / `putu()` / `putx()` (header `uefidos/cxx.h`), or `rt_*` from `uefidos/runtime.h` |
-| `std::map` / `std::unordered_map` / `std::set` | red-black tree / hash table with allocator plumbing | `std::vector` + `std::sort` + `std::lower_bound`, or a fixed-size open-addressing table (see `sdk/examples/`) |
-| `std::function` | needs type erasure + small-buffer storage | function pointers, or a small hand-written interface |
+| `std::unordered_map` / `std::set` / `std::multimap` | a hash table and a second tree would double the container code; `std::map` already covers ordered lookup | a sorted `std::vector` is still the cheaper answer for a few hundred keys |
+| `std::bind` and placeholders | a type zoo for a feature the SDK's own code never needed | write a lambda, or a small functor |
 | `std::thread`, `<atomic>`, `<mutex>` | the DOS world is single-threaded; UEFI has no preemption for us | cooperative code, or `INT 1Ch`/`INT 8` hooks in 16-bit code |
 | `std::regex`, `std::chrono`, `<random>`, `<locale>` | big, and the DOS clock is 55 ms ticks | `svc->get_ticks()`, `svc->get_time()`, hand-rolled PRNG |
 

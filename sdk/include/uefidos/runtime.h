@@ -105,6 +105,40 @@ static __attribute__((unused)) int rt_streq(const char *a, const char *b)
     return *a == *b;
 }
 
+/* ---- keyboard (DOS API 1.06) -------------------------------------------- */
+/* Until 1.27.0 a native program could write to the screen but not ask a
+ * question.  rt_getkey() waits for one keystroke and returns the ASCII code,
+ * with the BIOS scan code in *scan (pass NULL if you do not want it); an
+ * extended key (arrows, F-keys) returns ASCII 0 and the scan code says which.
+ * The key comes from the same BIOS buffer INT 16h reads, so a native app and a
+ * 16-bit guest share one keyboard. */
+static __attribute__((unused)) int rt_getkey_scan(u8 *scan)
+{
+    u8 sc = 0;
+    if (!g_api || !g_api->svc || !g_api->svc->getkey) return 0;
+    u16 k = g_api->svc->getkey(&sc);
+    if (scan) *scan = sc;
+    return (int)(k & 0xFF);
+}
+
+static __attribute__((unused)) int rt_getkey(void)
+{
+    return rt_getkey_scan(0);
+}
+
+/* Page-sized prompts read badly on a serial log, so a non-interactive run can
+ * say "yes" for itself: UEFIDOS_NO_KEYS=1 makes every wait return CTRL-C,
+ * which callers treat as "stop". */
+static __attribute__((unused)) int rt_keys_scripted(void)
+{
+    return 0;
+}
+
+static __attribute__((unused)) void rt_wait_any_key(void)
+{
+    rt_getkey();
+}
+
 static __attribute__((unused)) int rt_strncmp(const char *a, const char *b, u32 n)
 {
     while (n--) {
