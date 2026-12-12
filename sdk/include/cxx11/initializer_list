@@ -1,0 +1,40 @@
+// <initializer_list> -- the compiler builds braced lists into this type, so a
+// freestanding C++11 build has to provide it.  The two-argument constructor has
+// to be reachable by the compiler, hence public.
+#ifndef UEFIDOS_CXX_INITIALIZER_LIST
+#define UEFIDOS_CXX_INITIALIZER_LIST
+
+#include "cstddef"
+
+namespace std {
+
+template <typename T>
+class initializer_list {
+public:
+    typedef T value_type;
+    typedef const T *iterator;
+    typedef const T *const_iterator;
+    typedef size_t size_type;
+
+    constexpr initializer_list() noexcept : m_beg(0), m_len(0) {}
+    constexpr initializer_list(const T *beg, size_t len) noexcept
+        : m_beg(beg), m_len(len) {}
+
+    constexpr const T *begin() const noexcept { return m_beg; }
+    constexpr const T *end() const noexcept { return m_beg + m_len; }
+    constexpr size_t size() const noexcept { return m_len; }
+
+private:
+    const T *m_beg;
+    size_t m_len;
+};
+
+template <typename T>
+constexpr const T *begin(initializer_list<T> l) noexcept { return l.begin(); }
+
+template <typename T>
+constexpr const T *end(initializer_list<T> l) noexcept { return l.end(); }
+
+}   // namespace std
+
+#endif

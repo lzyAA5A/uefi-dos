@@ -1,0 +1,301 @@
+// <vector> -- contiguous dynamic array.  Growth doubles, `reserve` is explicit,
+// and there is no exception safety guarantee to speak of: a failed allocation
+// halts (no exceptions in this SDK), so a partially-constructed vector cannot
+// exist.
+#ifndef UEFIDOS_CXX_VECTOR
+#define UEFIDOS_CXX_VECTOR
+
+#include "new"
+#include "utility"
+#include "initializer_list"
+#include "cstddef"
+
+namespace std {
+
+template <typename T>
+class vector {
+public:
+    typedef T value_type;
+    typedef T *iterator;
+    typedef const T *const_iterator;
+    typedef T &reference;
+    typedef const T &const_reference;
+    typedef size_t size_type;
+
+    vector() : m_p(0), m_n(0), m_cap(0) {}
+
+    explicit vector(size_t n) : m_p(0), m_n(0), m_cap(0) { resize(n); }
+
+    vector(size_t n, const T &v) : m_p(0), m_n(0), m_cap(0)
+    {
+        resize(n, v);
+    }
+
+    vector(initializer_list<T> l) : m_p(0), m_n(0), m_cap(0)
+    {
+        reserve(l.size());
+        for (const T *p = l.begin(); p != l.end(); ++p) push_back(*p);
+    }
+
+    template <typename It>
+    vector(It first, It last) : m_p(0), m_n(0), m_cap(0)
+    {
+        for (; first != last; ++first) push_back(*first);
+    }
+
+    vector(const vector &o) : m_p(0), m_n(0), m_cap(0)
+    {
+        reserve(o.m_n);
+        for (size_t i = 0; i < o.m_n; i++) new (m_p + i) T(o.m_p[i]);
+        m_n = o.m_n;
+    }
+
+    vector(vector &&o) noexcept : m_p(o.m_p), m_n(o.m_n), m_cap(o.m_cap)
+    {
+        o.m_p = 0;
+        o.m_n = 0;
+        o.m_cap = 0;
+    }
+
+    vector &operator=(const vector &o)
+    {
+        if (this != &o) {
+            clear();
+            reserve(o.m_n);
+            for (size_t i = 0; i < o.m_n; i++) new (m_p + i) T(o.m_p[i]);
+            m_n = o.m_n;
+        }
+        return *this;
+    }
+
+    vector &operator=(vector &&o) noexcept
+    {
+        if (this != &o) {
+            destroy_all();
+            m_p = o.m_p;
+            m_n = o.m_n;
+            m_cap = o.m_cap;
+            o.m_p = 0;
+            o.m_n = 0;
+            o.m_cap = 0;
+        }
+        return *this;
+    }
+
+    ~vector() { destroy_all(); }
+
+    // ---- capacity ------------------------------------------------------
+    size_t size() const noexcept { return m_n; }
+    size_t capacity() const noexcept { return m_cap; }
+    bool empty() const noexcept { return m_n == 0; }
+
+    void reserve(size_t want)
+    {
+        if (want <= m_cap) return;
+        T *np = (T *)::operator new(want * sizeof(T));
+        for (size_t i = 0; i < m_n; i++) {
+            new (np + i) T(static_cast<T &&>(m_p[i]));
+            m_p[i].~T();
+        }
+        if (m_p) ::operator delete(m_p);
+        m_p = np;
+        m_cap = want;
+    }
+
+    void resize(size_t n)
+    {
+        if (n < m_n) {
+            for (size_t i = n; i < m_n; i++) m_p[i].~T();
+            m_n = n;
+            return;
+        }
+        if (n > m_cap) reserve(n > m_cap * 2 ? n : m_cap * 2 + 8);
+        for (size_t i = m_n; i < n; i++) new (m_p + i) T();
+        m_n = n;
+    }
+
+    void resize(size_t n, const T &v)
+    {
+        if (n < m_n) {
+            for (size_t i = n; i < m_n; i++) m_p[i].~T();
+            m_n = n;
+            return;
+        }
+        if (n > m_cap) reserve(n > m_cap * 2 ? n : m_cap * 2 + 8);
+        for (size_t i = m_n; i < n; i++) new (m_p + i) T(v);
+        m_n = n;
+    }
+
+    void clear() noexcept
+    {
+        for (size_t i = 0; i < m_n; i++) m_p[i].~T();
+        m_n = 0;
+    }
+
+    void shrink_to_fit()
+    {
+        if (m_n == m_cap) return;
+        if (!m_n) {
+            destroy_all();
+            return;
+        }
+        T *np = (T *)::operator new(m_n * sizeof(T));
+        for (size_t i = 0; i < m_n; i++) {
+            new (np + i) T(static_cast<T &&>(m_p[i]));
+            m_p[i].~T();
+        }
+        ::operator delete(m_p);
+        m_p = np;
+        m_cap = m_n;
+    }
+
+    // ---- element access -------------------------------------------------
+    T &operator[](size_t i) { return m_p[i]; }
+    const T &operator[](size_t i) const { return m_p[i]; }
+
+    /* `at` clamps: without exceptions there is nothing to throw, and a silent
+     * wrap is worse than repeating the last element. */
+    T &at(size_t i) { return m_p[i < m_n ? i : (m_n ? m_n - 1 : 0)]; }
+    const T &at(size_t i) const { return m_p[i < m_n ? i : (m_n ? m_n - 1 : 0)]; }
+
+    T &front() { return m_p[0]; }
+    T &back() { return m_p[m_n - 1]; }
+    const T &front() const { return m_p[0]; }
+    const T &back() const { return m_p[m_n - 1]; }
+    T *data() noexcept { return m_p; }
+    const T *data() const noexcept { return m_p; }
+
+    // ---- iterators ------------------------------------------------------
+    T *begin() noexcept { return m_p; }
+    T *end() noexcept { return m_p + m_n; }
+    const T *begin() const noexcept { return m_p; }
+    const T *end() const noexcept { return m_p + m_n; }
+    const T *cbegin() const noexcept { return m_p; }
+    const T *cend() const noexcept { return m_p + m_n; }
+
+    // ---- modifiers ------------------------------------------------------
+    void push_back(const T &v)
+    {
+        if (m_n == m_cap) reserve(m_cap ? m_cap * 2 : 8);
+        new (m_p + m_n) T(v);
+        m_n++;
+    }
+
+    void push_back(T &&v)
+    {
+        if (m_n == m_cap) reserve(m_cap ? m_cap * 2 : 8);
+        new (m_p + m_n) T(static_cast<T &&>(v));
+        m_n++;
+    }
+
+    template <typename... A>
+    void emplace_back(A &&... a)
+    {
+        if (m_n == m_cap) reserve(m_cap ? m_cap * 2 : 8);
+        new (m_p + m_n) T(static_cast<A &&>(a)...);
+        m_n++;
+    }
+
+    void pop_back() noexcept
+    {
+        if (!m_n) return;
+        m_n--;
+        m_p[m_n].~T();
+    }
+
+    iterator erase(iterator pos)
+    {
+        size_t i = (size_t)(pos - m_p);
+        for (size_t k = i; k + 1 < m_n; k++) m_p[k] = static_cast<T &&>(m_p[k + 1]);
+        pop_back();
+        return m_p + i;
+    }
+
+    iterator erase(iterator first, iterator last)
+    {
+        size_t i = (size_t)(first - m_p);
+        size_t j = (size_t)(last - m_p);
+        if (j <= i) return m_p + i;
+        size_t k = i;
+        for (size_t s = j; s < m_n; s++, k++) m_p[k] = static_cast<T &&>(m_p[s]);
+        size_t new_n = m_n - (j - i);
+        for (size_t s = new_n; s < m_n; s++) m_p[s].~T();
+        m_n = new_n;
+        return m_p + i;
+    }
+
+    iterator insert(iterator pos, const T &v)
+    {
+        size_t i = (size_t)(pos - m_p);
+        if (m_n == m_cap) {
+            size_t nc = m_cap ? m_cap * 2 : 8;
+            T *np = (T *)::operator new(nc * sizeof(T));
+            for (size_t k = 0; k < i; k++) new (np + k) T(static_cast<T &&>(m_p[k]));
+            new (np + i) T(v);
+            for (size_t k = i; k < m_n; k++)
+                new (np + k + 1) T(static_cast<T &&>(m_p[k]));
+            for (size_t k = 0; k < m_n; k++) m_p[k].~T();
+            if (m_p) ::operator delete(m_p);
+            m_p = np;
+            m_cap = nc;
+            m_n++;
+            return m_p + i;
+        }
+        if (m_n > i) {
+            new (m_p + m_n) T(static_cast<T &&>(m_p[m_n - 1]));
+            for (size_t k = m_n - 1; k > i; k--)
+                m_p[k] = static_cast<T &&>(m_p[k - 1]);
+            m_p[i] = v;
+        } else {
+            new (m_p + m_n) T(v);
+        }
+        m_n++;
+        return m_p + i;
+    }
+
+    void swap(vector &o) noexcept
+    {
+        T *p = m_p;
+        size_t n = m_n, c = m_cap;
+        m_p = o.m_p;
+        m_n = o.m_n;
+        m_cap = o.m_cap;
+        o.m_p = p;
+        o.m_n = n;
+        o.m_cap = c;
+    }
+
+private:
+    void destroy_all() noexcept
+    {
+        if (!m_p) return;
+        for (size_t i = 0; i < m_n; i++) m_p[i].~T();
+        ::operator delete(m_p);
+        m_p = 0;
+        m_n = 0;
+        m_cap = 0;
+    }
+
+    T *m_p;
+    size_t m_n;
+    size_t m_cap;
+};
+
+template <typename T>
+inline bool operator==(const vector<T> &a, const vector<T> &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (!(a[i] == b[i])) return false;
+    return true;
+}
+
+template <typename T>
+inline bool operator!=(const vector<T> &a, const vector<T> &b)
+{
+    return !(a == b);
+}
+
+}   // namespace std
+
+#endif

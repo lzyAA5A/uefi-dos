@@ -1,0 +1,165 @@
+// <algorithm> -- the handful of algorithms the demo/apps use.  Shell sort
+// instead of introsort: no recursion, no allocations, predictable on a
+// 16-bit-flavoured freestanding target.
+#ifndef UEFIDOS_CXX_ALGORITHM
+#define UEFIDOS_CXX_ALGORITHM
+
+#include "utility"
+#include "cstddef"
+
+namespace std {
+
+template <typename T> constexpr const T &min(const T &a, const T &b) { return b < a ? b : a; }
+template <typename T> constexpr const T &max(const T &a, const T &b) { return a < b ? b : a; }
+
+template <typename T, typename Cmp>
+constexpr const T &min(const T &a, const T &b, Cmp cmp) { return cmp(b, a) ? b : a; }
+template <typename T, typename Cmp>
+constexpr const T &max(const T &a, const T &b, Cmp cmp) { return cmp(a, b) ? b : a; }
+
+template <typename In, typename T>
+In find(In first, In last, const T &v)
+{
+    for (; first != last; ++first)
+        if (*first == v) return first;
+    return last;
+}
+
+template <typename In, typename Pred>
+In find_if(In first, In last, Pred p)
+{
+    for (; first != last; ++first)
+        if (p(*first)) return first;
+    return last;
+}
+
+template <typename In, typename T>
+size_t count(In first, In last, const T &v)
+{
+    size_t n = 0;
+    for (; first != last; ++first)
+        if (*first == v) n++;
+    return n;
+}
+
+template <typename In, typename Out>
+Out copy(In first, In last, Out dst)
+{
+    for (; first != last; ++first, ++dst) *dst = *first;
+    return dst;
+}
+
+template <typename Out, typename T>
+void fill(Out first, Out last, const T &v)
+{
+    for (; first != last; ++first) *first = v;
+}
+
+template <typename In, typename T>
+void iota_like_fill(In first, In last, T v)
+{
+    for (; first != last; ++first, ++v) *first = v;
+}
+
+template <typename A, typename B>
+bool equal(const A *first, const A *last, const B *other)
+{
+    for (; first != last; ++first, ++other)
+        if (!(*first == *other)) return false;
+    return true;
+}
+
+template <typename In>
+In min_element(In first, In last)
+{
+    if (first == last) return last;
+    In best = first;
+    for (++first; first != last; ++first)
+        if (*first < *best) best = first;
+    return best;
+}
+
+template <typename In>
+In max_element(In first, In last)
+{
+    if (first == last) return last;
+    In best = first;
+    for (++first; first != last; ++first)
+        if (*best < *first) best = first;
+    return best;
+}
+
+// Shell sort (Knuth gaps 1,4,13,40,...): stable enough for the sizes the SDK
+// handles, no recursion, in place.
+template <typename T>
+void sort(T first, T last)
+{
+    size_t n = (size_t)(last - first);
+    if (n < 2) return;
+    size_t gap = 1;
+    while (gap < n / 3) gap = gap * 3 + 1;
+    for (; gap > 0; gap /= 3) {
+        for (size_t i = gap; i < n; i++) {
+            auto tmp = first[i];
+            size_t j = i;
+            while (j >= gap && tmp < first[j - gap]) {
+                first[j] = first[j - gap];
+                j -= gap;
+            }
+            first[j] = tmp;
+        }
+    }
+}
+
+template <typename T, typename Cmp>
+void sort(T first, T last, Cmp cmp)
+{
+    size_t n = (size_t)(last - first);
+    if (n < 2) return;
+    size_t gap = 1;
+    while (gap < n / 3) gap = gap * 3 + 1;
+    for (; gap > 0; gap /= 3) {
+        for (size_t i = gap; i < n; i++) {
+            auto tmp = first[i];
+            size_t j = i;
+            while (j >= gap && cmp(tmp, first[j - gap])) {
+                first[j] = first[j - gap];
+                j -= gap;
+            }
+            first[j] = tmp;
+        }
+    }
+}
+
+template <typename T>
+void reverse(T first, T last)
+{
+    if (first == last) return;
+    --last;
+    while (first < last) {
+        std::swap(*first, *last);
+        ++first;
+        --last;
+    }
+}
+
+template <typename T>
+T *lower_bound(T *first, T *last, const T &v)
+{
+    size_t n = (size_t)(last - first);
+    while (n > 0) {
+        size_t half = n >> 1;
+        T *mid = first + half;
+        if (*mid < v) {
+            first = mid + 1;
+            n -= half + 1;
+        } else {
+            n = half;
+        }
+    }
+    return first;
+}
+
+}   // namespace std
+
+#endif

@@ -29,6 +29,87 @@
 
 #define DIR_RELOC 5
 
+/* Host builds: a fault inside a native app kills the whole harness process, and
+ * the console buffer dies with it -- so the only way to debug a crashing image
+ * is a vectored exception handler that reports the faulting RVA through the
+ * unbuffered serial path.  RIP - image base names the failing statement after
+ * `objdump -d`.  Kept in the tree because C++ images fault far more often than
+ * the C ones did (allocator size, static init order, null vtables). */
+#ifdef UEFIDOS_HOST
+#include <windows.h>
+static u8 *g_fault_base;
+static u32 g_fault_size;
+
+static void put_hex_u64(char *out, u64 v)
+{
+    static const char *hex = "0123456789abcdef";
+    for (int i = 15; i >= 0; i--) {
+        out[i] = hex[v & 0xF];
+        v >>= 4;
+    }
+}
+
+static LONG CALLBACK native_fault_handler(EXCEPTION_POINTERS *ep)
+{
+    if (!g_fault_base || !ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    u64 code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+        code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_PRIV_INSTRUCTION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    u64 rip = 0;
+    u64 acc = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    if (ep->ContextRecord) rip = (u64)ep->ContextRecord->Rip;
+#else
+    if (ep->ContextRecord) rip = (u64)ep->ContextRecord->Eip;
+#endif
+    if (ep->ExceptionRecord->ExceptionInformation[1])
+        acc = (u64)ep->ExceptionRecord->ExceptionInformation[1];
+    char line[128];
+    put_hex_u64(line, rip);
+    const char *p = "native app FAULT at rip=";
+    plat_serial_puts(p);
+    plat_serial_puts(line);
+    if (rip >= (u64)(uintptr_t)g_fault_base &&
+        rip < (u64)(uintptr_t)g_fault_base + g_fault_size) {
+        put_hex_u64(line, rip - (u64)(uintptr_t)g_fault_base);
+        plat_serial_puts(" rva=");
+        plat_serial_puts(line);
+    }
+    put_hex_u64(line, acc);
+    plat_serial_puts(" access=");
+    plat_serial_puts(line);
+    put_hex_u64(line, code);
+    plat_serial_puts(" code=");
+    plat_serial_puts(line);
+#if defined(_M_X64) || defined(__x86_64__)
+    /* register dump: the C++ allocator faults when its own head pointer is
+     * wrong, and rax/rcx/rdx are enough to tell a bad pointer from a bad size */
+    put_hex_u64(line, ep->ContextRecord ? (u64)ep->ContextRecord->Rax : 0);
+    plat_serial_puts(" rax=");
+    plat_serial_puts(line);
+    put_hex_u64(line, ep->ContextRecord ? (u64)ep->ContextRecord->Rcx : 0);
+    plat_serial_puts(" rcx=");
+    plat_serial_puts(line);
+    put_hex_u64(line, ep->ContextRecord ? (u64)ep->ContextRecord->Rdx : 0);
+    plat_serial_puts(" rdx=");
+    plat_serial_puts(line);
+#else
+    put_hex_u64(line, ep->ContextRecord ? (u64)ep->ContextRecord->Eax : 0);
+    plat_serial_puts(" eax=");
+    plat_serial_puts(line);
+#endif
+    plat_serial_puts(" base=");
+    put_hex_u64(line, (u64)(uintptr_t)g_fault_base);
+    plat_serial_puts(line);
+    plat_serial_puts(code == EXCEPTION_ACCESS_VIOLATION ? " (access violation)\n"
+                                                        : " (illegal/privileged insn)\n");
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static PVOID g_fault_veh;
+#endif
+
 /* A PE image can only run in a process of its own bitness: 32-bit code cannot
  * execute inside the x64 firmware build (or vice versa).  So the loader accepts
  * exactly one machine type, and reports the other as a bitness error instead of
@@ -103,7 +184,15 @@ int native_run_image(const u8 *img, u32 size, const char *args, int *exit_code)
         u32 raw_ptr = rd32(s + 20);
         if (!vsize && !raw_size) continue;
         if (rva >= size_of_image) continue;
-        u32 n = raw_size ? raw_size : vsize;
+        /* Only the file-backed part of a section exists in the file.  A .bss
+         * section has raw_size == 0 and raw_ptr == 0: copying `vsize` bytes
+         * "from offset 0" there sprayed the PE headers and the first bytes of
+         * .text over every uninitialised global -- invisible for years while
+         * .bss held only scalars initialised before use, fatal the moment the
+         * C++ runtime put its 4 MB arena there.  Uninitialised means already
+         * zero because the whole image is memset above. */
+        if (!raw_size) continue;
+        u32 n = raw_size < vsize ? raw_size : vsize;
         if (n > size_of_image - rva) n = size_of_image - rva;
         if (raw_ptr + n > size) n = (raw_ptr < size) ? size - raw_ptr : 0;
         if (n) memcpy(base + rva, img + raw_ptr, n);
@@ -143,7 +232,40 @@ int native_run_image(const u8 *img, u32 size, const char *args, int *exit_code)
     }
 
     if (entry_rva >= size_of_image) { plat_free_code(base, size_of_image); return 2; }
+
+    /* C++ needs its static constructors run before the entry point, and a
+     * freestanding image has no CRT to do it.  g++ collects every translation
+     * unit's `_GLOBAL__sub_I_*` into a `.ctors` section (linked with
+     * -Wl,--unique=.ctors so the section survives as its own PE section --
+     * without that flag ld folds it into .bss and the list is lost).  The
+     * section is a plain array of function pointers, already relocated above,
+     * so calling them in order is exactly what a CRT's __do_global_ctors does.
+     * Files are linked in ascending order, so the whole-program order matches
+     * the static initialisation order the standard promises. */
+    for (u16 i = 0; i < nsect; i++) {
+        const u8 *s = sect + (u32)i * 40;
+        if ((u32)(s - img) + 40 > size) break;
+        if (memcmp(s, ".ctors", 7) != 0) continue;
+        u32 vsize = rd32(s + 8);
+        u32 rva = rd32(s + 12);
+        if (!vsize || rva >= size_of_image) break;
+        u32 n = vsize / 8;
+        for (u32 k = 0; k < n; k++) {
+            u32 off = rva + k * 8;
+            if (off + 8 > size_of_image) break;
+            u64 p = rd64(base + off);
+            if (!p || p == ~(u64)0 || p == 0xFFFFFFFFu) continue;
+            ((void (*)(void))(uintptr_t)p)();
+        }
+        break;
+    }
+
     native_entry fn = (native_entry)(void *)(base + entry_rva);
+#ifdef UEFIDOS_HOST
+    g_fault_base = base;
+    g_fault_size = size_of_image;
+    if (!g_fault_veh) g_fault_veh = AddVectoredExceptionHandler(1, native_fault_handler);
+#endif
     int rc = fn(&g_dosapi_exports, args);
     if (exit_code) *exit_code = rc;
     /* the image stays mapped: a native app may leave state behind that later

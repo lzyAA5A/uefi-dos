@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.16.9).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.17.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7873,3 +7873,59 @@ nibble stays available as a host-only hook; the shipped default is unchanged so
   the shell afterwards instead of guessing.
 
 itest 96 passed / 0 failed.
+
+## Round 79 -- C++11 arrives, and the loader bug that made it impossible (1.17.0)
+
+Not a Windows round, but it lands in the same release series, and the loader fix
+below is the kind of thing that only a C++ image could expose.
+
+**Goal.**  A real C++11 target for native apps: `RUN64 CPP11.EXE` is a
+freestanding C++11 program (no CRT, no libstdc++, no libgcc) whose output is the
+feature matrix, 19 groups of `[ok]`/`[fail]`.
+
+**What the language side needed.**
+
+* `sdk/include/cxx11/` -- our own `<vector>`, `<string>`, `<memory>`, `<array>`,
+  `<algorithm>`, `<type_traits>`, `<utility>`, `<limits>`, `<initializer_list>`,
+  `<new>`, `<cstdint>`, `<cstddef>`.  `-nostdinc++` makes them the only standard
+  headers in scope, so a stray `#include <map>` fails at compile time instead of
+  dragging libstdc++ into a `-nostdlib` link.
+* `sdk/cxx/runtime.cpp` -- `operator new/delete` over a 4 MB static arena,
+  `memcpy/memset/memmove/memcmp/strlen` (gcc emits calls to them even
+  freestanding), `atexit`/`__cxa_atexit`/`__cxa_finalize`, `__cxa_guard_*`,
+  `__cxa_pure_virtual`.
+* Deliberately absent, and documented: exceptions, RTTI, iostreams, `std::map`,
+  `std::function`, threads.  See `docs/cpp11.md` for the matrix and the reasons.
+
+**Allocator, measured.**  The first build crashed inside `std::string`'s
+constructor at `-O2` but worked at `-O0`/`-Os` -- gcc vectorises the copy loop
+into 16-byte SSE moves, and a payload at 8 mod 16 faults.  The block header is
+now 32 bytes with 16-byte-rounded sizes, so `new` gives the alignment `malloc`
+would.
+
+**Loader defect 1: static constructors never ran.**  g++ puts each translation
+unit's `_GLOBAL__sub_I_*` into a `.ctors` section.  The loader mapped the image
+and called the entry point, so nothing walked it: global objects were
+unconstructed.  It now calls every entry of a `.ctors` PE section before the
+entry point.  `-Wl,--unique=.ctors` is required, because without it ld folds that
+orphan section into `.bss` and the list disappears.
+
+**Loader defect 2: `.bss` was filled with the first bytes of the PE file.**  The
+section copy read `n = raw_size ? raw_size : vsize` and then copied from
+`raw_ptr` -- which is 0 for an uninitialised section.  So `.bss` received `vsize`
+bytes of the image file starting at offset 0: PE headers, then `.text`.
+Harmless while `.bss` held only scalars that were assigned before use; fatal once
+a 4 MB zeroed arena lived there.  The allocator's head pointer came back holding
+`0xe0412b4820e88348` -- the bytes of `sub $0x20,%rax; sub -0x20(%rcx),%rax` from
+its own free path.  File-less sections are now skipped entirely (the whole image
+is already memset to zero).
+
+**Debugging support that found it.**  A fault in a native app kills the harness
+process and takes the buffered console with it.  Host builds now install a
+vectored exception handler that reports `rip`, `rip - image_base` (feed it to
+`objdump -d`), the fault address and `rax`/`rcx`/`rdx` through the *unbuffered*
+serial path.
+
+**Verification.**  `CPP11.EXE` 19 ok / 0 failed; `CPP1132.EXE` builds for the
+IA32 firmware; `HELLO64`/`FILET64`/`BENCH64` unchanged; itest 96 passed /
+0 failed.

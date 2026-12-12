@@ -1,0 +1,118 @@
+// <type_traits> -- the subset of C++11 type traits this SDK actually uses and
+// promises.  Deliberately small: everything here compiles with a freestanding
+// -ffreestanding -fno-exceptions g++, and nothing pulls in libstdc++.
+#ifndef UEFIDOS_CXX_TYPE_TRAITS
+#define UEFIDOS_CXX_TYPE_TRAITS
+
+namespace std {
+
+// ---- integral_constant -------------------------------------------------
+template <typename T, T V>
+struct integral_constant {
+    static constexpr T value = V;
+    typedef T value_type;
+    typedef integral_constant type;
+    constexpr operator value_type() const noexcept { return value; }
+    constexpr value_type operator()() const noexcept { return value; }
+};
+
+typedef integral_constant<bool, true> true_type;
+typedef integral_constant<bool, false> false_type;
+
+template <bool B> struct bool_constant : integral_constant<bool, B> {};
+
+// ---- remove / add qualifiers -------------------------------------------
+template <typename T> struct remove_const { typedef T type; };
+template <typename T> struct remove_const<const T> { typedef T type; };
+template <typename T> struct remove_volatile { typedef T type; };
+template <typename T> struct remove_volatile<volatile T> { typedef T type; };
+template <typename T> struct remove_cv {
+    typedef typename remove_const<typename remove_volatile<T>::type>::type type;
+};
+
+template <typename T> struct add_const { typedef const T type; };
+template <typename T> struct add_pointer { typedef T *type; };
+
+template <typename T> struct remove_reference { typedef T type; };
+template <typename T> struct remove_reference<T &> { typedef T type; };
+template <typename T> struct remove_reference<T &&> { typedef T type; };
+
+template <typename T> struct remove_pointer { typedef T type; };
+template <typename T> struct remove_pointer<T *> { typedef T type; };
+template <typename T> struct remove_pointer<T *const> { typedef T type; };
+
+template <typename T> struct add_lvalue_reference {
+    typedef typename remove_reference<T>::type &type;
+};
+
+template <typename T> struct is_reference : false_type {};
+template <typename T> struct is_reference<T &> : true_type {};
+template <typename T> struct is_reference<T &&> : true_type {};
+
+// ---- categories --------------------------------------------------------
+template <typename A, typename B> struct is_same : false_type {};
+template <typename A> struct is_same<A, A> : true_type {};
+
+template <typename T> struct is_const : false_type {};
+template <typename T> struct is_const<const T> : true_type {};
+
+template <typename T> struct is_pointer : false_type {};
+template <typename T> struct is_pointer<T *> : true_type {};
+template <typename T> struct is_pointer<T *const> : true_type {};
+
+template <typename T> struct is_void : is_same<typename remove_cv<T>::type, void> {};
+
+template <typename T> struct is_integral : false_type {};
+template <> struct is_integral<bool> : true_type {};
+template <> struct is_integral<char> : true_type {};
+template <> struct is_integral<signed char> : true_type {};
+template <> struct is_integral<unsigned char> : true_type {};
+template <> struct is_integral<short> : true_type {};
+template <> struct is_integral<unsigned short> : true_type {};
+template <> struct is_integral<int> : true_type {};
+template <> struct is_integral<unsigned int> : true_type {};
+template <> struct is_integral<long> : true_type {};
+template <> struct is_integral<unsigned long> : true_type {};
+template <> struct is_integral<long long> : true_type {};
+template <> struct is_integral<unsigned long long> : true_type {};
+
+template <typename T> struct is_floating_point : false_type {};
+template <> struct is_floating_point<float> : true_type {};
+template <> struct is_floating_point<double> : true_type {};
+template <> struct is_floating_point<long double> : true_type {};
+
+template <typename T>
+struct is_arithmetic
+    : bool_constant<is_integral<T>::value || is_floating_point<T>::value> {};
+
+template <typename T> struct is_enum : bool_constant<__is_enum(T)> {};
+template <typename T> struct is_class : bool_constant<__is_class(T)> {};
+template <typename T> struct is_pod : bool_constant<__is_pod(T)> {};
+
+template <typename T>
+struct is_trivially_copyable : bool_constant<__is_trivially_copyable(T)> {};
+
+// ---- conditional / enable_if ------------------------------------------
+template <bool B, typename T, typename F> struct conditional { typedef T type; };
+template <typename T, typename F> struct conditional<false, T, F> { typedef F type; };
+
+template <bool B, typename T = void> struct enable_if {};
+template <typename T> struct enable_if<true, T> { typedef T type; };
+
+// ---- decay -------------------------------------------------------------
+template <typename T> struct decay {
+    typedef typename remove_cv<typename remove_reference<T>::type>::type type;
+};
+template <typename T> struct decay<T[]> { typedef T *type; };
+template <typename T, unsigned N> struct decay<T[N]> { typedef T *type; };
+
+// ---- misc --------------------------------------------------------------
+template <typename T, T V> struct integral_constant_helper : integral_constant<T, V> {};
+
+template <typename T> struct underlying_type { typedef __underlying_type(T) type; };
+
+template <bool B> using enable_if_t = typename enable_if<B>::type;
+
+}   // namespace std
+
+#endif

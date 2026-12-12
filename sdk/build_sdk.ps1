@@ -1,13 +1,20 @@
-# Build the native SDK examples with the local MinGW-w64 gcc (Windows host).
+# Build the native SDK examples with the local MinGW-w64 toolchain (Windows host).
 # Unix/macOS users should use sdk/Makefile with a mingw-w64 cross compiler.
+#
+# Two flavours are built:
+#   C    examples with gcc   (freestanding, no CRT, -std=gnu11)
+#   C++11 examples with g++  (-std=c++11, -fno-exceptions -fno-rtti, plus the
+#                             freestanding runtime in sdk/cxx/runtime.cpp)
 param(
     [string]$Gcc = 'C:\msys64\mingw64\bin\gcc.exe',
+    [string]$Gxx = '',
     [string]$OutDir = 'build\sdk'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
 if (-not (Test-Path $Gcc)) { throw "gcc not found: $Gcc" }
+if (-not $Gxx) { $Gxx = Join-Path (Split-Path -Parent $Gcc) 'g++.exe' }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 $cflags = @(
@@ -15,12 +22,15 @@ $cflags = @(
     '-fno-builtin', '-fno-stack-protector', '-fno-asynchronous-unwind-tables',
     '-fno-unwind-tables', '-fno-ident', '-fno-pic', '-Isdk/include'
 )
+# -Wl,--unique=.ctors keeps the C++ static-constructor list a real PE section;
+# without it ld folds .ctors into another section and the loader cannot find the
+# static initialisers (a C++ app then runs with unconstructed globals).
 $ldflags = @(
     '-nostdlib', '-Wl,--subsystem,10', '-Wl,-e,uefidos_main',
-    '-Wl,--enable-reloc-section', '-Wl,--no-insert-timestamp'
+    '-Wl,--unique=.ctors', '-Wl,--enable-reloc-section', '-Wl,--no-insert-timestamp'
 )
 
-$targets = @(
+$ctargets = @(
     @{ name = 'HELLO64.EXE'; machine = '-m64'; src = 'sdk/examples/hello64.c' },
     @{ name = 'HELLO32.EXE'; machine = '-m32'; src = 'sdk/examples/hello64.c' },
     @{ name = 'FILET64.EXE'; machine = '-m64'; src = 'sdk/examples/filetool.c' },
@@ -28,11 +38,36 @@ $targets = @(
     @{ name = 'BENCH64.EXE'; machine = '-m64'; src = 'sdk/examples/bench.c' },
     @{ name = 'BENCH32.EXE'; machine = '-m32'; src = 'sdk/examples/bench.c' }
 )
-foreach ($t in $targets) {
+foreach ($t in $ctargets) {
     $out = Join-Path $OutDir $t.name
     Write-Host "SDK: $($t.name)"
     & $Gcc @cflags @($t.machine) @ldflags -o $out $t.src
     if ($LASTEXITCODE -ne 0) { throw "sdk build failed for $($t.name)" }
-    $len = (Get-Item $out).Length
-    Write-Host ("SDK: {0} ({1} bytes)" -f $out, $len)
+    Write-Host ("SDK: {0} ({1} bytes)" -f $out, (Get-Item $out).Length)
+}
+
+# ---- C++11 ---------------------------------------------------------------
+if (Test-Path $Gxx) {
+    $cxxflags = @(
+        '-O2', '-std=c++11', '-ffreestanding', '-Wall', '-Wextra',
+        '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics',
+        '-fno-builtin', '-fno-stack-protector', '-fno-asynchronous-unwind-tables',
+        '-fno-unwind-tables', '-fno-ident', '-fno-pic',
+        # -nostdinc++ makes our own <vector>/<string>/... in sdk/include/cxx11 the
+        # only standard headers in scope, so nothing can pull in libstdc++.
+        '-nostdinc++', '-Isdk/include/cxx11', '-Isdk/include'
+    )
+    $cxxtargets = @(
+        @{ name = 'CPP11.EXE'; machine = '-m64'; src = 'sdk/examples/cpp11.cpp' },
+        @{ name = 'CPP1132.EXE'; machine = '-m32'; src = 'sdk/examples/cpp11.cpp' }
+    )
+    foreach ($t in $cxxtargets) {
+        $out = Join-Path $OutDir $t.name
+        Write-Host "SDK: $($t.name) (C++11)"
+        & $Gxx @cxxflags @($t.machine) @ldflags -o $out $t.src sdk/cxx/runtime.cpp
+        if ($LASTEXITCODE -ne 0) { throw "sdk C++ build failed for $($t.name)" }
+        Write-Host ("SDK: {0} ({1} bytes)" -f $out, (Get-Item $out).Length)
+    }
+} else {
+    Write-Host "SDK: g++ not found ($Gxx) -- C++11 examples skipped"
 }

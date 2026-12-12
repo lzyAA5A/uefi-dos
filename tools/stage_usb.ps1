@@ -46,8 +46,8 @@ foreach ($t in $tools) {
     $src = "build\$t"
     if (Test-Path $src) { Copy-Item $src "$stage\TOOLS\$t" -Force } else { "MISSING $src" }
 }
-# native 32/64-bit benchmarks (sdk/build_sdk.ps1)
-foreach ($t in @('BENCH64.EXE', 'BENCH32.EXE')) {
+# native 32/64-bit benchmarks and the C++11 feature check (sdk/build_sdk.ps1)
+foreach ($t in @('BENCH64.EXE', 'BENCH32.EXE', 'CPP11.EXE', 'CPP1132.EXE')) {
     $src = "build\sdk\$t"
     if (Test-Path $src) { Copy-Item $src "$stage\TOOLS\$t" -Force } else { "MISSING $src" }
 }
@@ -66,7 +66,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.16.9 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.17.0 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
@@ -333,6 +333,17 @@ $readme = @(
     '  TOOLS\BENCH32.EXE    the 32-bit twin of BENCH64, but a 64-bit kernel',
     '                       runs only 64-bit images: it needs the 32-bit',
     '                       loader (EFI\BOOT\BOOTIA32.EFI)',
+    '',
+    'C++11 -- A REAL COMPILER TARGET, NOT A TOY',
+    '  RUN64 TOOLS\CPP11.EXE    runs the C++11 feature check: 19 groups print',
+    '                       [ok]/[fail] (classes, virtual dispatch, templates,',
+    '                       lambdas, move semantics, std::vector/string/array,',
+    '                       unique_ptr/shared_ptr, initializer_list, enum class,',
+    '                       user-defined literals, static ctors, allocator).',
+    '                       Heap is a 4 MB static arena, 0 leaked bytes at exit.',
+    '  docs\cpp11.md        the feature matrix, the exact g++ command line, and',
+    '                       what is deliberately missing (exceptions, RTTI,',
+    '                       iostreams, threads, std::map).',
     '',
     'TYPE B*.TXT prints the file (TYPE accepts wildcards).  Compare two machines',
     'line by line; AUTOBANC total summed rate is a rough single figure.',

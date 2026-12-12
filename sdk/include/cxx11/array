@@ -1,0 +1,81 @@
+// <array> -- std::array<T,N> as a plain aggregate, so it stays trivially
+// copyable and can live in .bss.
+#ifndef UEFIDOS_CXX_ARRAY
+#define UEFIDOS_CXX_ARRAY
+
+#include "cstddef"
+
+namespace std {
+
+template <typename T, size_t N>
+struct array {
+    typedef T value_type;
+    typedef T *iterator;
+    typedef const T *const_iterator;
+    typedef T &reference;
+    typedef const T &const_reference;
+    typedef size_t size_type;
+
+    T elems[N ? N : 1];         /* N==0 is not supported: keep the type well formed */
+
+    T &operator[](size_t i) { return elems[i]; }
+    const T &operator[](size_t i) const { return elems[i]; }
+
+    /* No exceptions: `at` clamps instead of throwing so a bad index cannot take
+     * the machine down without a message. */
+    T &at(size_t i) { return elems[i < N ? i : N - 1]; }
+    const T &at(size_t i) const { return elems[i < N ? i : N - 1]; }
+
+    T &front() { return elems[0]; }
+    T &back() { return elems[N - 1]; }
+    const T &front() const { return elems[0]; }
+    const T &back() const { return elems[N - 1]; }
+
+    constexpr size_t size() const noexcept { return N; }
+    constexpr bool empty() const noexcept { return N == 0; }
+
+    T *begin() { return elems; }
+    T *end() { return elems + N; }
+    const T *begin() const { return elems; }
+    const T *end() const { return elems + N; }
+    T *data() { return elems; }
+    const T *data() const { return elems; }
+
+    void fill(const T &v)
+    {
+        for (size_t i = 0; i < N; i++) elems[i] = v;
+    }
+
+    void swap(array &o)
+    {
+        for (size_t i = 0; i < N; i++) {
+            T t = elems[i];
+            elems[i] = o.elems[i];
+            o.elems[i] = t;
+        }
+    }
+};
+
+template <typename T, size_t N>
+inline bool operator==(const array<T, N> &a, const array<T, N> &b)
+{
+    for (size_t i = 0; i < N; i++)
+        if (!(a[i] == b[i])) return false;
+    return true;
+}
+
+template <typename T, size_t N>
+inline bool operator!=(const array<T, N> &a, const array<T, N> &b)
+{
+    return !(a == b);
+}
+
+template <size_t I, typename T, size_t N>
+T &get(array<T, N> &a) { return a[I]; }
+
+template <size_t I, typename T, size_t N>
+const T &get(const array<T, N> &a) { return a[I]; }
+
+}   // namespace std
+
+#endif

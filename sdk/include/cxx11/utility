@@ -1,0 +1,106 @@
+// <utility> -- move/forward/swap/pair plus a couple of C++14 conveniences the
+// containers here use internally.  No exceptions, so nothing throws.
+#ifndef UEFIDOS_CXX_UTILITY
+#define UEFIDOS_CXX_UTILITY
+
+#include "type_traits"
+#include "cstddef"
+
+namespace std {
+
+// ---- move / forward ----------------------------------------------------
+template <typename T>
+constexpr typename remove_reference<T>::type &&move(T &&v) noexcept
+{
+    return static_cast<typename remove_reference<T>::type &&>(v);
+}
+
+template <typename T>
+constexpr T &&forward(typename remove_reference<T>::type &v) noexcept
+{
+    return static_cast<T &&>(v);
+}
+
+template <typename T>
+constexpr T &&forward(typename remove_reference<T>::type &&v) noexcept
+{
+    return static_cast<T &&>(v);
+}
+
+// ---- swap --------------------------------------------------------------
+template <typename T>
+void swap(T &a, T &b) noexcept
+{
+    T t = static_cast<T &&>(a);
+    a = static_cast<T &&>(b);
+    b = static_cast<T &&>(t);
+}
+
+template <typename T, size_t N>
+void swap(T (&a)[N], T (&b)[N]) noexcept
+{
+    for (size_t i = 0; i < N; i++) swap(a[i], b[i]);
+}
+
+// ---- declval -----------------------------------------------------------
+template <typename T> typename add_lvalue_reference<T>::type declval() noexcept;
+
+// ---- pair --------------------------------------------------------------
+template <typename A, typename B>
+struct pair {
+    typedef A first_type;
+    typedef B second_type;
+    A first;
+    B second;
+
+    pair() : first(), second() {}
+    pair(const A &a, const B &b) : first(a), second(b) {}
+    template <typename U, typename V>
+    pair(U &&a, V &&b) : first(static_cast<U &&>(a)), second(static_cast<V &&>(b)) {}
+
+    pair(const pair &o) : first(o.first), second(o.second) {}
+    pair(pair &&o) : first(static_cast<A &&>(o.first)), second(static_cast<B &&>(o.second)) {}
+
+    pair &operator=(const pair &o)
+    {
+        first = o.first;
+        second = o.second;
+        return *this;
+    }
+
+    void swap(pair &o)
+    {
+        std::swap(first, o.first);
+        std::swap(second, o.second);
+    }
+};
+
+template <typename A, typename B>
+inline pair<A, B> make_pair(A a, B b)
+{
+    return pair<A, B>(a, b);
+}
+
+template <typename A, typename B>
+inline bool operator==(const pair<A, B> &x, const pair<A, B> &y)
+{
+    return x.first == y.first && x.second == y.second;
+}
+
+template <typename A, typename B>
+inline bool operator!=(const pair<A, B> &x, const pair<A, B> &y)
+{
+    return !(x == y);
+}
+
+// ---- integer sequences (used by the tuple-free call helpers) -----------
+template <size_t... N> struct index_sequence {};
+template <size_t N, size_t... S> struct make_index_sequence_impl
+    : make_index_sequence_impl<N - 1, N - 1, S...> {};
+template <size_t... S> struct make_index_sequence_impl<0, S...>
+    : index_sequence<S...> {};
+template <size_t N> using make_index_sequence = make_index_sequence_impl<N>;
+
+}   // namespace std
+
+#endif
