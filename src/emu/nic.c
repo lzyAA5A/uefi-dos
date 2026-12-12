@@ -783,8 +783,12 @@ void nic_report(void)
     if (!g_nic_ready) nic_reset();
     plat_puts("NET: NE2000 (DP8390) at I/O 300h, no IRQ, polling\n");
     plat_puts("NET: media: ");
-    plat_puts(g_wire ? "physical wire -- frames are relayed by the firmware NIC\n"
-                     : "virtual LAN inside the emulator\n");
+    if (g_wire) {
+        plat_puts("physical wire -- frames go through the firmware NIC, link ");
+        plat_puts(plat_net_link() ? "up\n" : "down\n");
+    } else {
+        plat_puts("virtual LAN inside the emulator\n");
+    }
     plat_puts("NET: MAC ");
     for (int i = 0; i < MAC_SIZE; i++) {
         put_hex_byte(g_par[i]);

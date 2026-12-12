@@ -249,6 +249,70 @@ transmit/receive counters.
    `CX`, the loop counter).  Every value is now formatted into a buffer and
    printed with a single DOS write.
 
+## The harness wire: the SNP path, exercised without hardware (1.21.0)
+
+1.20.0 shipped the bridge from the emulated card to the firmware's
+`EFI_SIMPLE_NETWORK` -- `plat_net_present()` / `plat_net_mac()` /
+`plat_net_send()` / `plat_net_recv()`, MAC taken from `Mode->CurrentAddress`,
+frames relayed raw in both directions.  It compiled, it was released, and **no
+test had ever executed it**.  The harness has no firmware to ask for a NIC, and
+QEMU+OVMF cannot address the emulated USB mouse well enough to be a verification
+path.  A code path that only ever compiled is a hope, not a feature.
+
+So the host platform now presents a wire.  `UEFIDOS_WIRE=1` makes
+`src/host/host_plat.c`:
+
+* report `plat_net_present() == 1`, `plat_net_link() == 1` and hand out the MAC
+  `52:54:46:44:4F:AA` -- so `nic_pick_media()` inside `nic_reset()` takes the
+  wired branch, exactly as it would on a machine with a real NIC;
+* record every frame the card transmits (`plat_host_wire_tx()` etc. expose the
+  counters to the harness);
+* answer a DHCP DISCOVER from a server at **192.168.1.1** offering
+  **192.168.1.50/24**, and queue that reply for the next `plat_net_recv()`.
+
+The addresses matter.  They are deliberately *not* the virtual LAN's 10.0.2.x,
+so a passing test says something specific: the packet left through
+`plat_net_send()`, the medium produced the answer, and the answer came back
+through polled `plat_net_recv()` into the receive ring.  Nothing inside the
+emulator can answer 192.168.1.x, so `vnet_send()` -- the in-emulator LAN -- is
+provably not involved.
+
+Verified with the shipped 16-bit client, one binary, two mediums:
+
+```
+> NETWIRE                       (UEFIDOS_WIRE=1)
+netwire: card MAC 52:54:46:44:4F:AA
+netwire: broadcasting DHCP DISCOVER, 0156 bytes
+netwire: frame accepted by the driver, waiting for an OFFER
+netwire: DHCP OFFER received
+netwire:   your address   192.168.1.50
+netwire:   subnet mask    255.255.255.0
+netwire:   router         192.168.1.1
+netwire:   dns            192.168.1.1
+netwire: [ok] DISCOVER -> OFFER: the card transmitted and received
+
+> NET
+NET: media: physical wire -- frames go through the firmware NIC, link up
+NET: MAC 52:54:46:44:4F:AA
+NET: wire frames tx 1 rx 1, errors tx 0 rx 0
+```
+
+With the wire off the same binary prints `your address 10.0.2.15` and `NET`
+says `virtual LAN inside the emulator`, so the medium is visible and the guest
+does not need to know which one it is on.
+
+`plat_net_link()` is new in the platform layer: on UEFI it returns
+`Mode->MediaPresent`, and a firmware that reports `MediaPresentSupported = 0` is
+counted as *up* rather than as a refusal to send -- a NIC that cannot sense the
+link must still be allowed to transmit.  The host answers with the wire state.
+`NET` prints it next to the medium.
+
+The lesson is worth writing down, because it cost the previous round its
+verification: **a platform hook that only one build configuration reaches needs
+a fake on the other side before it ships.**  The same trick already existed for
+SMOOTH (`UEFIDOS_SMOOTH` plus `gfx_write_ppm()`), and it is why the smoothing
+work could be checked without a screen.
+
 ## What is deliberately not done yet
 
 * **Bridging to the real wire.**  The firmware already has `SNP` (raw Ethernet

@@ -85,12 +85,16 @@ void plat_free_code(void *p, u32 size);
  * handed over whole, 14-byte header included, exactly as SNP wants them.
  *
  *   plat_net_present()  -> 1 when a firmware NIC was opened
+ *   plat_net_link()     -> 1 when the medium says the link is up
  *   plat_net_mac(mac6)  -> 1 when `mac6` was filled with the card MAC
  *   plat_net_send()     -> 0 on success, -1 on error
  *   plat_net_recv()     -> frame length, 0 = nothing waiting, -1 = error
  * Both directions are polled; there is no interrupt path.  The host build
- * returns 0 from plat_net_present(), so the virtual LAN stays in charge there. */
+ * reports no wire by default (the virtual LAN stays in charge) but can present
+ * a synthetic one with UEFIDOS_WIRE=1, which is how the bridge itself gets
+ * tested without hardware. */
 int  plat_net_present(void);
+int  plat_net_link(void);
 int  plat_net_mac(u8 *mac6);
 int  plat_net_send(const void *frame, int len);
 int  plat_net_recv(void *buf, int max);

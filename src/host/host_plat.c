@@ -875,11 +875,175 @@ int plat_cpu_numbers(int *fam, int *mod, int *stp, int *base_mhz, int *cur_mhz)
 }
 
 /* ---- physical wire ----------------------------------------------------- *
- * The harness has no firmware to ask for a NIC, so the emulated card stays on
- * the in-emulator virtual LAN (10.0.2.0/24 with an ARP/ICMP/UDP:7/DHCP
- * server).  That is deliberate: a test that passes here is testing the same
- * code path a wired build uses, just with the other medium. */
-int plat_net_present(void) { return 0; }
-int plat_net_mac(u8 *mac6) { (void)mac6; return 0; }
-int plat_net_send(const void *frame, int len) { (void)frame; (void)len; return -1; }
-int plat_net_recv(void *buf, int max) { (void)buf; (void)max; return -1; }
+ * Plain harness runs have no firmware to ask for a NIC, so the emulated card
+ * stays on the in-emulator virtual LAN (10.0.2.0/24 with an ARP/ICMP/UDP:7/
+ * DHCP server).  UEFIDOS_WIRE=1 instead presents a *synthetic* wire: the host
+ * claims a firmware NIC with MAC 52:54:46:44:4F:AA, records every frame the
+ * card transmits and plays a DHCP server on 192.168.1.1 that offers
+ * 192.168.1.50/24.  Addresses deliberately differ from the virtual LAN, so a
+ * passing test proves the frame really travelled through plat_net_send() and
+ * came back through plat_net_recv() -- the same path a UEFI build uses with
+ * EFI_SIMPLE_NETWORK_PROTOCOL -- and not through vnet_send(). */
+#define HWIRE_MAC0 0x52
+#define HWIRE_QUEUE 8
+#define HWIRE_FRAME 1600
+
+static const u8 h_wire_mac[6] = { 0x52, 0x54, 0x46, 0x44, 0x4F, 0xAA };
+static u8  h_wire_rx[HWIRE_QUEUE][HWIRE_FRAME];
+static int h_wire_rx_len[HWIRE_QUEUE];
+static int h_wire_rx_head, h_wire_rx_tail;
+static u8  h_wire_last_tx[HWIRE_FRAME];
+static int h_wire_last_tx_len;
+static u8  h_wire_reply[HWIRE_FRAME];
+static unsigned long h_wire_n_tx, h_wire_n_rx, h_wire_n_dhcp;
+
+int plat_host_wire_tx(void)      { return (int)(h_wire_n_tx & 0x7FFFFFFFul); }
+int plat_host_wire_rx(void)      { return (int)(h_wire_n_rx & 0x7FFFFFFFul); }
+int plat_host_wire_dhcp(void)    { return (int)(h_wire_n_dhcp & 0x7FFFFFFFul); }
+int plat_host_wire_last(const u8 **frame)
+{
+    if (frame) *frame = h_wire_last_tx;
+    return h_wire_last_tx_len;
+}
+
+static int h_wire_env(void)
+{
+    const char *v = getenv("UEFIDOS_WIRE");
+    if (!v || !v[0]) return 0;
+    if (v[0] == '0' && !v[1]) return 0;      /* UEFIDOS_WIRE=0 means off */
+    return 1;
+}
+
+static void h_wr16be(u8 *p, u16 v)
+{
+    p[0] = (u8)(v >> 8);
+    p[1] = (u8)(v & 0xFF);
+}
+static u16 h_rd16be(const u8 *p)
+{
+    return (u16)((p[0] << 8) | p[1]);
+}
+static u16 h_cksum(const u8 *p, int len)
+{
+    u32 sum = 0;
+    for (int i = 0; i + 1 < len; i += 2) sum += (u32)((p[i] << 8) | p[i + 1]);
+    if (len & 1) sum += (u32)(p[len - 1] << 8);
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (u16)(~sum & 0xFFFF);
+}
+static void h_copy(void *dst, const void *src, int n)
+{
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    for (int i = 0; i < n; i++) d[i] = s[i];
+}
+
+static void h_wire_queue(const u8 *frame, int len)
+{
+    int next = (h_wire_rx_tail + 1) % HWIRE_QUEUE;
+    if (next == h_wire_rx_head || len <= 0 || len > HWIRE_FRAME) return;  /* full */
+    h_copy(h_wire_rx[h_wire_rx_tail], frame, len);
+    h_wire_rx_len[h_wire_rx_tail] = len;
+    h_wire_rx_tail = next;
+}
+
+/* Answer a DHCP DISCOVER with an OFFER of 192.168.1.50/24 from 192.168.1.1.
+ * Same wire layout as the virtual LAN's server (raw BOOTP, 280-byte body). */
+static int h_wire_dhcp_reply(const u8 *frame, int len)
+{
+    if (len < 14 + 20 + 8 + 240) return 0;
+    const u8 *ip = frame + 14;
+    if ((ip[0] >> 4) != 4 || ip[9] != 17) return 0;
+    int ihl = (ip[0] & 0x0F) * 4;
+    if (ihl < 20) return 0;
+    const u8 *udp = ip + ihl;
+    if (h_rd16be(udp + 2) != 67) return 0;
+    const u8 *b = udp + 8;
+    int blen = (int)h_rd16be(udp + 4) - 8;
+    if (blen < 244) return 0;
+    if (b[0] != 1) return 0;
+    if (b[236] != 0x63 || b[237] != 0x82 || b[238] != 0x53 || b[239] != 0x63) return 0;
+    int discover = 0;
+    for (int i = 240; i + 1 < blen && i < 400; ) {
+        u8 c = b[i];
+        if (c == 255) break;
+        if (c == 0) { i++; continue; }
+        int l = b[i + 1];
+        if (c == 53 && l >= 1 && i + 2 < blen && b[i + 2] == 1) discover = 1;
+        i += 2 + l;
+    }
+    if (!discover) return 0;
+
+    u8 *reply = h_wire_reply;
+    const int ylen = 280;
+    h_copy(reply, frame + 6, 6);                 /* dst = the guest's MAC */
+    h_copy(reply + 6, h_wire_mac, 6);
+    h_wr16be(reply + 12, 0x0800);
+    u8 *o = reply + 14;
+    u8 *u = o + 20;
+    u8 *d = u + 8;
+    for (int i = 0; i < 20 + 8 + ylen; i++) o[i] = 0;
+    o[0] = 0x45;
+    h_wr16be(o + 2, (u16)(20 + 8 + ylen));
+    h_wr16be(o + 6, 0x4000);
+    o[8] = 64;
+    o[9] = 17;
+    o[12] = 192; o[13] = 168; o[14] = 1; o[15] = 1;          /* server 192.168.1.1 */
+    o[16] = o[17] = o[18] = o[19] = 0xFF;                    /* broadcast */
+    h_wr16be(o + 10, h_cksum(o, 20));
+    h_wr16be(u, 67);
+    h_wr16be(u + 2, 68);
+    h_wr16be(u + 4, (u16)(8 + ylen));
+    h_wr16be(u + 6, 0);
+    d[0] = 2; d[1] = 1; d[2] = 6;
+    h_copy(d + 4, b + 4, 4);                     /* xid */
+    h_copy(d + 10, b + 10, 2);                   /* flags */
+    d[16] = 192; d[17] = 168; d[18] = 1; d[19] = 50;   /* yiaddr offered */
+    d[20] = 192; d[21] = 168; d[22] = 1; d[23] = 1;    /* siaddr */
+    h_copy(d + 28, b + 28, 16);                  /* chaddr */
+    d[236] = 0x63; d[237] = 0x82; d[238] = 0x53; d[239] = 0x63;
+    int k = 240;
+    d[k++] = 53; d[k++] = 1; d[k++] = 2;                     /* DHCP OFFER */
+    d[k++] = 54; d[k++] = 4; d[k++] = 192; d[k++] = 168; d[k++] = 1; d[k++] = 1;
+    d[k++] = 1;  d[k++] = 4; d[k++] = 255; d[k++] = 255; d[k++] = 255; d[k++] = 0;
+    d[k++] = 3;  d[k++] = 4; d[k++] = 192; d[k++] = 168; d[k++] = 1; d[k++] = 1;
+    d[k++] = 6;  d[k++] = 4; d[k++] = 192; d[k++] = 168; d[k++] = 1; d[k++] = 1;
+    d[k++] = 51; d[k++] = 4; d[k++] = 0; d[k++] = 1; d[k++] = 0x51; d[k++] = 0x80;
+    d[k++] = 255;
+    return 14 + 20 + 8 + ylen;
+}
+
+int plat_net_present(void) { return h_wire_env(); }
+int plat_net_link(void)    { return h_wire_env(); }
+int plat_net_mac(u8 *mac6)
+{
+    if (!h_wire_env()) return 0;
+    if (mac6) h_copy(mac6, h_wire_mac, 6);
+    return 1;
+}
+int plat_net_send(const void *frame, int len)
+{
+    if (!h_wire_env()) return -1;
+    if (!frame || len <= 0 || len > HWIRE_FRAME) return -1;
+    const u8 *f = (const u8 *)frame;
+    h_copy(h_wire_last_tx, f, len);
+    h_wire_last_tx_len = len;
+    h_wire_n_tx++;
+    int r = h_wire_dhcp_reply(f, len);
+    if (r > 0) {
+        h_wire_n_dhcp++;
+        h_wire_queue(h_wire_reply, r);       /* the "wire" answers the DISCOVER */
+    }
+    return 0;
+}
+int plat_net_recv(void *buf, int max)
+{
+    if (!h_wire_env()) return -1;
+    if (h_wire_rx_head == h_wire_rx_tail) return 0;      /* nothing waiting */
+    int len = h_wire_rx_len[h_wire_rx_head];
+    if (len > max) len = max;
+    if (buf && len > 0) h_copy(buf, h_wire_rx[h_wire_rx_head], len);
+    h_wire_rx_head = (h_wire_rx_head + 1) % HWIRE_QUEUE;
+    h_wire_n_rx++;
+    return len;
+}

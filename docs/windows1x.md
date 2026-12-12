@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.19.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.21.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8056,3 +8056,17 @@ frames, which is why the bug survived.  The pop now returns `int`.
 Regressions: `--itest` 96 passed / 0 failed, `NET16` 2 of 2, `NETPROBE` 6 ok /
 0 failed, Windows 2.10 still reaches its desktop with a legible file list and
 the pointer at 320,100.  `BOOTX64.EFI` 313822 B, `BOOTIA32.EFI` 306757 B.
+
+## Round 83 -- the network round is checked on the wire side too (1.21.0)
+
+Not a Windows round: no change to the emulator's 8086, video or mouse paths.
+1.21.0 gives the **firmware-NIC path a synthetic wire in the harness**, so the
+bridge shipped in 1.20.0 is now executed rather than merely compiled
+(`docs/network.md`, "The harness wire").  A DHCP DISCOVER from `NETWIRE` comes
+back as an OFFER of **192.168.1.50/24** -- an address range the in-emulator
+virtual LAN cannot produce -- which proves the frame travelled through
+`plat_net_send()` and back through `plat_net_recv()`.
+
+Regression evidence for this document: Windows 2.10 still reaches its desktop
+with the card present (frame rendered and inspected, pointer at 320,100),
+Windows 2.03 unchanged, `--itest` 96 passed / 0 failed.

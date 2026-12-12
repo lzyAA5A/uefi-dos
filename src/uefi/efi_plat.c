@@ -2061,6 +2061,17 @@ int plat_net_mac(u8 *mac6)
     return 1;
 }
 
+/* Is the medium actually up?  Firmware that does not implement link sensing
+ * reports MediaPresentSupported = 0, in which case a successfully opened device
+ * is the best answer available -- the alternative would be to refuse to send on
+ * hardware that works. */
+int plat_net_link(void)
+{
+    if (!snp_open()) return 0;
+    if (!g_snp->Mode || !g_snp->Mode->MediaPresentSupported) return 1;
+    return g_snp->Mode->MediaPresent ? 1 : 0;
+}
+
 int plat_net_send(const void *frame, int len)
 {
     if (!snp_open() || !frame || len < g_snp_hdr || len > 1514) return -1;
