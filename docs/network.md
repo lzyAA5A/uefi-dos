@@ -102,6 +102,13 @@ A small, documented subset of the FTP/Crynwr interface (no handles, no upcalls):
 | 04h | counters | `AX` tx frames, `BX` rx frames, `CX` dropped, `DX` pending |
 | 05h | ring state | `AX` BNRY, `BX` CURR, `CX` PSTART, `DX` PSTOP |
 
+A real-mode guest reaches this gate through the IVT, so `INT 7Fh` has to be
+listed in `hooked_int()` in `src/emu/emu.c`.  It was not, until 1.19.0: every
+vector the emulator does not service points at a lone `IRET`, so a guest's
+`int 7Fh` returned immediately with `AX` untouched and the packet driver was
+unreachable from DOS — while the native `svc->net_*` path (which does not use
+the IVT) worked fine and hid the bug.  `NET16.COM` below is what found it.
+
 ### 3. `svc->net_*` — the native (32/64-bit) API
 
     u16  net_send(const void *frame, u16 len);   /* 0 = ok */
@@ -127,6 +134,47 @@ The stack is honest about its scope: no TCP, no fragmentation, no
 retransmission, no routing, and `at()`-style clamping instead of exceptions
 (there are none in this SDK).
 
+## `NET16.COM` — the same card, driven from 16-bit DOS
+
+`tools/net16.asm` (built by `build/mkbench.ps1`, shipped as `TOOLS\NET16.COM`)
+is the test that a real-mode program can actually use the card, and it walks
+both entry points:
+
+    NET16 -- emulated NE2000 driven from a 16-bit DOS program
+    net16: programming DP8390 registers (page 0/1, ring 46h..7Fh) ... done
+    net16: frame remote-DMA'd to 4000h, TBCR/TXP armed, PTX seen.
+    net16: ring bnry=0046 cur=0047 hdr=01474000 read=003C
+    net16: frame in the ring, header read, BNRY advanced.
+    net16: [ok] register path: transmit, ring read, ICMP echo reply
+    net16: packet driver MAC words 52544F53
+    net16: INT 7Fh delivered a frame.
+    net16: [ok] packet driver path: probe, send, receive
+    net16: counters: tx frames 0002, rx frames 0002
+    net16: checks passed 0002 of 2
+
+* **Register path.**  Nothing is a shortcut: the program stops the card, writes
+  page 1 (`PAR0..5`, `CURR`), page 0 (`PSTART`/`PSTOP`/`BNRY`/`TPSR`), forces a
+  whole 50-byte Ethernet frame into card memory through the data port with a
+  remote DMA, arms `TBCR`+`TXP`, waits for `PTX` in `ISR`, then flips to page 1
+  to read `CURR`, compares it with `BNRY`, remote-DMAs the 4-byte ring header
+  (`01 47 40 00` = status, next page, length 64), reads the frame out and
+  advances `BNRY` to the header's `next` page.
+* **Packet driver path.**  `AH=00` probe (MAC words `5254`/`4644`/`4F53`), `AH=02`
+  send, `AH=03` receive, `AH=04` counters — the frame it gets back must be an
+  IPv4 echo reply with our ICMP id.
+
+Both paths build the ICMP echo request byte by byte and check the reply, so a
+pass means the ring, the DMA engine, the checksum handling and the virtual LAN
+all agree.  Two bugs came out of writing it:
+
+1. **`hooked_int()` did not list `0x7F`** (see above) — the documented packet
+   driver was unreachable from real mode.  Fixed in `src/emu/emu.c`.
+2. The first version of the test added the card's window base (`4000h`) to an
+   address that is already absolute, so every remote-DMA read of the ring
+   returned zeros; the diagnostic line the test prints (`ring bnry=.. cur=..
+   hdr=....  read=....`) is what showed it, and it is worth keeping —
+   `hdr=01474000 read=003C` is the whole ring handshake in one line.
+
 ## What is deliberately not done yet
 
 * **Bridging to the real wire.**  The firmware already has `SNP` (raw Ethernet
@@ -147,5 +195,6 @@ retransmission, no routing, and `at()`-style clamping instead of exceptions
 | | |
 | --- | --- |
 | `NET` | card registers, MAC, ring pointers, counters, last ARP target, last frame head |
-| `RUN64 TOOLS\NETPROBE.EXE` | the six-check network probe (on the USB stick) |
+| `RUN64 TOOLS\NETPROBE.EXE` | the six-check network probe, native 32/64-bit (on the USB stick) |
+| `TOOLS\NET16.COM` | the same card from 16-bit DOS: DP8390 registers + `INT 7Fh` |
 | `docs/cpp11.md` | the C++11 side of the same SDK the probe is written in |

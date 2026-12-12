@@ -5929,12 +5929,13 @@ u16 emu_pop16(Emu *e) { return pop16(e); }
 static int hooked_int(int n)
 {
     /* 0xE0 is UEFI-DOS's extended-file API and 0xE1 is the XMS driver entry.
-     * Both are reached from real mode through the IVT, so they have to be here
-     * or a guest's "int E1h" lands on the do-nothing stub and every XMS call
-     * silently returns whatever was in AX. */
+     * 0x7F is the NE2000 packet-driver gate.  All three are reached from real
+     * mode through the IVT, so they have to be here or a guest's "int E1h" /
+     * "int 7Fh" lands on the do-nothing stub and every call silently returns
+     * whatever was already in AX. */
     return n == 0x10 || n == 0x13 || n == 0x15 || n == 0x16 || n == 0x1A || n == 0x20 ||
            n == 0x21 || n == 0x27 || n == 0x2F || n == 0x31 || n == 0x33 ||
-           n == 0x60 || n == 0xE0 || n == 0xE1;
+           n == 0x60 || n == 0x7F || n == 0xE0 || n == 0xE1;
 }
 
 static void install_ivt(Emu *e)

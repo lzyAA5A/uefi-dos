@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.18.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.19.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -7986,3 +7986,39 @@ inspected); 2.03 unchanged (same splash, same halt pattern).  itest 96 passed /
 **Next.**  Bridge the same card to `EFI_SIMPLE_NETWORK` (raw Ethernet in, raw
 Ethernet out) so a real wire becomes reachable -- nothing above `nic.c` has to
 change, which is exactly why the layer was built this way.
+
+## Round 81 -- a 16-bit guest finally drives the network card (1.19.0)
+
+Round 80 shipped the NE2000 and three ways to talk to it, verified two of them,
+and took the third (`INT 7Fh`) on trust.  `NET16.COM` (`tools/net16.asm`,
+`build/mkbench.ps1`) closes that hole by driving the silicon from an emulated
+8086 exactly like a real packet driver would, and it immediately found a bug:
+
+* **`hooked_int()` in `src/emu/emu.c` did not list `0x7F`.**  Every vector the
+  emulator does not service points at `MAGIC_SEG:STUB_OFF`, a lone `IRET`, and
+  the dispatch shortcut returns before any handler runs — so a guest's
+  `int 7Fh` returned with `AX` untouched.  The packet driver needed by every DOS
+  network program was unreachable from real mode, and the native
+  `svc->net_*` path (no IVT involved) worked, which is precisely why the
+  1.18.0 verification missed it.  One `|| n == 0x7F` fixes it.
+* Writing the test also produced two lessons kept in the source: the ring
+  header address is **absolute card memory** (`page << 8`), so adding the
+  window base `4000h` makes every remote-DMA read return zeros; and a diagnostic
+  line (`ring bnry=.. cur=.. hdr=....  read=....`) turns that class of bug into
+  one glance at `hdr=01474000 read=003C`.
+
+The test walks both paths and asserts on the reply frame, not on the card's
+opinion of itself:
+
+    net16: ring bnry=0046 cur=0047 hdr=01474000 read=003C
+    net16: [ok] register path: transmit, ring read, ICMP echo reply
+    net16: packet driver MAC words 52544F53
+    net16: [ok] packet driver path: probe, send, receive
+    net16: checks passed 0002 of 2
+
+`NET16.COM` is on the stick (`TOOLS\NET16.COM`) and in the release zip.  Windows
+regression re-run on the same build: 2.10 still reaches its desktop
+(`build/net210reg.png`), `--itest` 96 passed / 0 failed.  The two firmware images
+are byte-for-byte the same size as 1.18.0 (BOOTX64.EFI 310226 B, BOOTIA32.EFI
+302734 B): all fifteen serviced vectors fit in one 16-bit mask test, so adding
+`0x7F` to it costs nothing.
