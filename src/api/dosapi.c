@@ -280,6 +280,60 @@ static u16 dapi_getkey(u8 *scan)
     return (u16)(asc & 0xFF);
 }
 
+/* ---- 1.07: the native framebuffer ---------------------------------- */
+#define DAPI_GFX_MAX_W 640
+#define DAPI_GFX_MAX_H 480
+
+static u8  g_dapi_fb[DAPI_GFX_MAX_W * DAPI_GFX_MAX_H];
+static u8  g_dapi_dac[16 * 3];
+static int g_dapi_gfx_w, g_dapi_gfx_h, g_dapi_gfx_on;
+
+/* The sixteen EGA/VGA colours in the card's 6-bit space, so a picture drawn
+ * here matches what a 16-colour guest mode would show. */
+static const u8 dapi_ega[16][3] = {
+    {  0,  0,  0 }, {  0,  0, 42 }, {  0, 42,  0 }, {  0, 42, 42 },
+    { 42,  0,  0 }, { 42,  0, 42 }, { 42, 21,  0 }, { 42, 42, 42 },
+    { 21, 21, 21 }, { 21, 21, 63 }, { 21, 63, 21 }, { 21, 63, 63 },
+    { 63, 21, 21 }, { 63, 21, 63 }, { 63, 63, 21 }, { 63, 63, 63 }
+};
+
+static u16 dapi_gfx_begin(u16 w, u16 h)
+{
+    if (!w || !h || w > DAPI_GFX_MAX_W || h > DAPI_GFX_MAX_H) return 1;
+    if (plat_video_gfx_begin((int)w, (int)h) != 0) return 2;
+    for (int i = 0; i < 16; i++) {
+        g_dapi_dac[i * 3 + 0] = dapi_ega[i][0];
+        g_dapi_dac[i * 3 + 1] = dapi_ega[i][1];
+        g_dapi_dac[i * 3 + 2] = dapi_ega[i][2];
+    }
+    g_dapi_gfx_w = (int)w;
+    g_dapi_gfx_h = (int)h;
+    g_dapi_gfx_on = 1;
+    for (int i = 0; i < (int)w * (int)h; i++) g_dapi_fb[i] = 0;
+    plat_video_gfx_show(g_dapi_fb, g_dapi_gfx_w, g_dapi_gfx_h, g_dapi_dac);
+    return 0;
+}
+
+static void *dapi_gfx_frame(void)
+{
+    return g_dapi_gfx_on ? (void *)g_dapi_fb : (void *)0;
+}
+
+static void dapi_gfx_flip(void)
+{
+    if (g_dapi_gfx_on)
+        plat_video_gfx_show(g_dapi_fb, g_dapi_gfx_w, g_dapi_gfx_h, g_dapi_dac);
+}
+
+static u16 dapi_gfx_end(void)
+{
+    if (g_dapi_gfx_on) {
+        plat_video_text();
+        g_dapi_gfx_on = 0;
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* table                                                               */
 /* ------------------------------------------------------------------ */
@@ -319,7 +373,11 @@ const dosapi_services g_dosapi = {
     dapi_net_reset,
     dapi_net_mac,
     dapi_net_media,
-    dapi_getkey
+    dapi_getkey,
+    dapi_gfx_begin,
+    dapi_gfx_frame,
+    dapi_gfx_flip,
+    dapi_gfx_end
 };
 
 const dosapi_exports g_dosapi_exports = {

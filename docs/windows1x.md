@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.27.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.28.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8397,3 +8397,72 @@ run DOS applications full-screen, so the only route there is a 16-bit DOS-mode
 browser over the `INT 7Fh` packet driver -- and the 16-bit side currently stops
 at `NETWIRE.COM`'s DHCP exchange and `NET16.COM`'s DP8390 register work.  That
 is a project of its own, and `docs/browser.md` records where it would start.
+
+## Round 90 -- Windows 1.04, reinstalled with a colour display (1.28.0)
+
+The ask was to reinstall Windows 1.04 choosing a colour screen and see whether a
+colour desktop appears.  It does -- and the way in matters, because Windows 1.x
+has no `.DRV` file to edit after the fact.
+
+**How 1.04 stores its display driver.** `WIN.INI` has no `display=` key, the
+kernel opens no `.DRV` at run time (file tracing on both the CGA and the EGA
+builds shows only `WIN100.OVL`, `WIN.INI`, the `.FON` files and `WIN100.BIN`),
+and `WIN100.BIN` contains no driver names at all.  SETUP *merges* the chosen
+driver into the kernel: the EGA-high-res install has `WIN.COM` 5002 /
+`WIN100.OVL` 220160, the CGA install 4879 / 216512.  So the display type can only
+be changed by running SETUP again.
+
+**Running SETUP.** The install set is `F:\1231\_tmp\win104\d1..d7.img` (360 KB
+disks) with 1.44 MB rebuilds `h1..h7.img` beside them.  Two traps:
+
+* a 360 KB image in a 1.44 MB drive fails large reads -- `SETUP.EXE` dies with
+  `General failure reading drive A` even though `DIR A:` lists the disk fine.
+  Use the 1.44 MB rebuilds.
+* the first read after any `change floppy0` fails once; settle the media with a
+  `DIR A:` before starting SETUP.
+
+Answer sequence that works (`build/q104.py` drives the QEMU monitor,
+`build/inst104.py` is the scripted variant):
+
+```
+a: -> SETUP -> C (continue) -> ENTER (C:\WINDOWS) -> C -> ENTER (US keyboard)
+-> 2 (Microsoft Mouse, Bus/Serial) -> <graphics> -> ENTER
+-> Build disk -> Utilities disk -> N (no printer) -> Font disk
+-> Desktop Applications -> Write disk
+```
+
+The graphics list matters:
+
+| # | choice | driver | mode |
+|---|--------|--------|------|
+| 1 | IBM CGA / COMPAQ | CGA.DRV | 640x200x2 (mono) |
+| 3 | EGA with Monochrome Display | EGAMONO.DRV | 640x350x2 |
+| 4 | EGA with Enhanced Color Display (B/W only) | EGAHIBW.DRV | 640x350x2 |
+| 5 | EGA with Enhanced Color Display or PC Color Display | EGALORES.DRV | 320x200x16 |
+| 6 | EGA (more than 64K) with Enhanced Color Display | EGAHIRES.DRV | 640x350x16 |
+
+**Option 5 gives a colour desktop.**  `build/q104_62.png` is the QEMU screendump
+of the freshly installed system: white window body, blue title bar with
+`MS-DOS Executive`, yellow menu bar, cyan/green borders, black text -- sixteen
+colours, legible text, the file list of `C:\WINDOWS` in three columns.  That is
+Windows 1.04 in colour, installed from its own SETUP disks, on this emulator's
+disk format.
+
+**Option 6 (640x350x16) does not come out right.**  SETUP merges it (OVL grows to
+220160, `WIN.COM` to 5002) and QEMU renders a colour desktop whose *layout* is
+correct but whose glyphs are noise -- the fonts the hires driver wants are not
+the ones the merge produced.  Not pursued: option 5 already answers the question.
+
+**On UEFI-DOS itself the colour install does not paint.**  Booted from a
+UEFI-DOS image built out of the installed tree, Windows 1.04 runs, sets mode 6
+(the splash), then mode 3, then mode 6 again, and idles in its
+`INT 21h AH=4F/AH=1A` loop with a blank 640x200 screen; `UEFIDOS_TRACE_VID` shows
+no other video call and `UEFIDOS_TRACE_PORTS` shows no EGA register write at all.
+So the colour display driver stops before it switches modes -- an emulator gap,
+not a DOS gap, since the *CGA* install of the same version reaches its desktop
+here.  It is the next thing to chase in this line of work, and it is written down
+here rather than left as a surprise.
+
+The CGA desktop of the same release still boots in UEFI-DOS, and the colour
+install's file set is kept at `F:\1231\_tmp\w104lo` (extracted from
+`F:\1231\_tmp\win104\hd.img`).

@@ -141,3 +141,61 @@ even when it exists it will be a text browser, because that is what a 16-colour
 * No caching and no partial pages: a 24 KB response limit, and a longer page is
   reported as truncated rather than silently rewritten.
 * Only one connection at a time, and it closes the way HTTP/1.0 says.
+
+## A graphical browser: the pixels come from DOS API 1.07 (1.28.0)
+
+BROWSE.EXE prints a page into the console.  A console is not a user interface,
+and the ask was for one with a picture in it, so 1.28.0 adds the missing half of
+the native API: **the framebuffer**.
+
+### The service
+
+Three calls, the same shape a 1990s graphics library had, and no more:
+
+```
+u16  gfx_begin(u16 w, u16 h);    -- 0 = ok; w*h <= 640*480
+void *gfx_frame(void);           -- w*h bytes, palette index per pixel
+void gfx_flip(void);             -- hand the buffer to the display
+u16  gfx_end(void);              -- back to the 80x25 text screen
+```
+
+The palette is the sixteen EGA/VGA colours in the card's 6-bit space, so a
+picture looks the same in a harness frame dump, on a panel, and in a QEMU
+screendump -- which is exactly what makes it testable.  Kernel side the three
+calls are `dapi_gfx_*` in `src/api/dosapi.c`: they call `plat_video_gfx_begin()`
+/ `plat_video_gfx_show()` / `plat_video_text()`, the plumbing the emulated EGA
+modes already used.  `sdk/include/uefidos/gfx.h` wraps them with the helpers a
+program actually wants (fill, box, bevel, one character, a string, a dithered
+desktop); `sdk/include/uefidos/font8x8.h` carries the kernel's own 8x8 font, so
+text drawn by an application matches text drawn by the console.
+
+### The browser
+
+`BROWSEG.EXE` (36 KB, C++11, `sdk/examples/netgfx.cpp`) fetches a page with the
+same tiny TCP stack and draws it:
+
+* a dithered desktop, a raised window, a blue title bar with the URL, a menu row,
+  a white page area with a sunken border, a scroll bar and a status bar;
+* the page text in the kernel font, wrapped to 76 columns, links marked `[n]`;
+* the page buffer comes from the **64-bit native heap** (`new unsigned char[24576]`)
+  -- the same arena the C++11 SDK allocates from;
+* keys: SPACE page down, ENTER one line, arrows one line, B back, R reload,
+  1..9 follow that link, Q quit; `--once` draws one page and leaves on the next
+  key, so an automated run terminates;
+* `--log FILE` mirrors the console half of the run into a file, like NETBOOT.
+
+Harness runs (virtual LAN `10.0.2.2`, and `UEFIDOS_WIRE=1` for the synthetic
+wire) both fetch and render: `478 bytes, 2 link(s)` on the virtual LAN, the
+`UEFI-DOS virtual LAN` page with its two links; `build/browseg2.png` is the
+640x350 frame the emulator handed to the platform.
+
+### The bug the picture found
+
+The first render came out **mirrored**, glyph by glyph.  The font table in
+`src/common/font8x8.c` is `font8x8_basic`, where **bit 0 is the leftmost pixel**;
+both `gfx_char()` and -- this is the interesting part -- the kernel's own
+`cga_glyph()` in `src/emu/int21.c` walked the bits the other way round
+(`0x80 >> col`).  So every character the emulator drew *inside a CGA graphics
+mode* had been mirrored since that renderer was written; text mode was fine
+because it does not use this table at all.  Both now read bit 0 as the leftmost
+pixel.  A picture is a test that prose is not.

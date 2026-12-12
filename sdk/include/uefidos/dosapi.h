@@ -32,7 +32,7 @@ typedef signed int         i32;
 typedef signed short       i16;
 typedef unsigned long long u64;
 
-#define DOSAPI_VERSION 0x0106u      /* 1.06: getkey() (read the keyboard);
+#define DOSAPI_VERSION 0x0107u      /* 1.06: getkey() (read the keyboard);
                                      * 1.05: net_media() (where the card is: virtual LAN
                                      * or physical wire, link, firmware-NIC stage);
                                      * 1.04: net_mac(); 1.03: net_* (emulated NE2000);
@@ -156,6 +156,12 @@ typedef struct dosapi_services {
      * pair INT 16h AH=00 gives a 16-bit program, from the same BIOS buffer.
      * runtime.h wraps it as rt_getkey()/rt_getkey_scan()/rt_wait_any_key(). */
     u16  (*getkey)(void *scan);
+
+    /* 1.07 (1.28.0): an 8-bit pixel framebuffer (16 EGA/VGA colours). */
+    u16  (*gfx_begin)(u16 w, u16 h);
+    void *(*gfx_frame)(void);
+    void (*gfx_flip)(void);
+    u16  (*gfx_end)(void);
 } dosapi_services;
 
 /* What a native app receives as its first argument (and what an EFI

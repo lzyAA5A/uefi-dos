@@ -73,7 +73,9 @@ if (Test-Path $Gxx) {
         # on purpose: the FAT12/16 image in the release zip keeps short names
         # only, and a 9-character "NETBROWSE.EXE" arrived there as NETBRO~1.EXE.
         @{ name = 'BROWSE.EXE'; machine = '-m64'; src = 'sdk/examples/netbrowse.cpp' },
-        @{ name = 'BROWSE32.EXE'; machine = '-m32'; src = 'sdk/examples/netbrowse.cpp' }
+        @{ name = 'BROWSE32.EXE'; machine = '-m32'; src = 'sdk/examples/netbrowse.cpp' },
+@{ name = 'BROWSEG.EXE'; machine = '-m64'; src = 'sdk/examples/netgfx.cpp' },
+@{ name = 'BROWSEG32.EXE'; machine = '-m32'; src = 'sdk/examples/netgfx.cpp' }
     )
     foreach ($t in $cxxtargets) {
         $out = Join-Path $OutDir $t.name

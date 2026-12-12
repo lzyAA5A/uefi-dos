@@ -48,7 +48,8 @@ foreach ($t in $tools) {
 }
 # native 32/64-bit benchmarks and the C++11 feature check (sdk/build_sdk.ps1)
 foreach ($t in @('BENCH64.EXE', 'BENCH32.EXE', 'CPP11.EXE', 'CPP1132.EXE', 'NETPROBE.EXE',
-                 'NETBOOT.EXE', 'NETBOOT32.EXE', 'BROWSE.EXE', 'BROWSE32.EXE')) {
+                 'NETBOOT.EXE', 'NETBOOT32.EXE', 'BROWSE.EXE', 'BROWSE32.EXE',
+     'BROWSEG.EXE', 'BROWSEG32.EXE')) {
     $src = "build\sdk\$t"
     if (Test-Path $src) { Copy-Item $src "$stage\TOOLS\$t" -Force } else { "MISSING $src" }
 }
@@ -67,7 +68,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.27.0 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.28.0 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',

@@ -1987,7 +1987,7 @@ static void cga_glyph(Emu *e, int col, int row, u8 ch, u8 attr)
     for (r = 0; r < 8; r++) {
         u8 bits = glyph ? glyph[r] : 0;
         for (c = 0; c < 8; c++) {
-            int on = (bits >> (7 - c)) & 1;
+            int on = (bits >> c) & 1;   /* font8x8_basic: bit 0 = leftmost */
             cga_set(e, col * 8 + c, row * 8 + r, (u8)(on ? fg : bg));
         }
     }

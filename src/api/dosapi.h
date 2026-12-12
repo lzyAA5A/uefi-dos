@@ -22,7 +22,7 @@
 
 #include "uefidos.h"
 
-#define DOSAPI_VERSION 0x0106u      /* 1.06: getkey() -- a native program can read the
+#define DOSAPI_VERSION 0x0107u      /* 1.06: getkey() -- a native program can read the
                                      * keyboard (the console's other half: putc writes,
                                      * getkey reads).  1.05 added net_media() (which
                                      * medium the card is on), 1.04 net_mac() (the card's
@@ -139,6 +139,24 @@ typedef struct dosapi_services {
      * of the console.  The key comes from the same BIOS buffer INT 16h reads,
      * so a native app and a 16-bit guest see one keyboard. */
     u16  (*getkey)(u8 *scan);
+
+    /* 1.07 (1.28.0): a pixel framebuffer a native program can own.  A native
+     * program could only write text; this hands it the pixels.
+     *
+     *     if (api->svc->gfx_begin(640, 350) == 0) {
+     *         u8 *fb = api->svc->gfx_frame();          -- w*h bytes, 8 bit
+     *         fb[y * 640 + x] = colour;                -- palette 0..15
+     *         api->svc->gfx_flip();                    -- present it
+     *     }
+     *     api->svc->gfx_end();                         -- back to text
+     *
+     * Colours are the sixteen EGA/VGA ones, so the same picture looks the same
+     * in the harness dump, on the panel and in a screendump.  Sizes are limited
+     * to 640x480 (see dapi_gfx_begin); 0 = ok. */
+    u16  (*gfx_begin)(u16 w, u16 h);
+    void *(*gfx_frame)(void);
+    void (*gfx_flip)(void);
+    u16  (*gfx_end)(void);
 } dosapi_services;
 
 /* What an EFI application finds under UEFIDOS_API_GUID. */
