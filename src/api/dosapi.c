@@ -263,6 +263,12 @@ static u16 dapi_net_mac(void *mac)
     return nic_packet_mac((u8 *)mac) == 0 ? 0 : 1;
 }
 
+/* 1.05: medium + link + how far the firmware NIC open got (see dosapi.h). */
+static u16 dapi_net_media(void)
+{
+    return (u16)(nic_media_state() & 0xFFFF);
+}
+
 /* ------------------------------------------------------------------ */
 /* table                                                               */
 /* ------------------------------------------------------------------ */
@@ -300,7 +306,8 @@ const dosapi_services g_dosapi = {
     dapi_net_recv,
     dapi_net_info,
     dapi_net_reset,
-    dapi_net_mac
+    dapi_net_mac,
+    dapi_net_media
 };
 
 const dosapi_exports g_dosapi_exports = {

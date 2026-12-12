@@ -32,7 +32,9 @@ typedef signed int         i32;
 typedef signed short       i16;
 typedef unsigned long long u64;
 
-#define DOSAPI_VERSION 0x0104u      /* 1.04: net_mac(); 1.03: net_* (emulated NE2000);
+#define DOSAPI_VERSION 0x0105u      /* 1.05: net_media() (where the card is: virtual LAN
+                                     * or physical wire, link, firmware-NIC stage);
+                                     * 1.04: net_mac(); 1.03: net_* (emulated NE2000);
                                      * 1.02: cpu_info() */
 
 /* UEFI configuration-table GUID -> dosapi_exports
@@ -140,6 +142,12 @@ typedef struct dosapi_services {
      * answers the address that was in the request, and the NIC drops a frame
      * addressed to somebody else.  Ask instead of guessing. */
     u16  (*net_mac)(void *mac);
+
+    /* 1.05 (1.23.0): bit 0 = physical wire (0 = the LAN inside the emulator),
+     * bit 1 = link up, bits 8-13 = how far opening the firmware NIC got
+     * (5 = opened, 2 = no EFI_SIMPLE_NETWORK instance, 1 = host build).
+     * net.h wraps this as net_medium()/net_stage_name(). */
+    u16  (*net_media)(void);
 } dosapi_services;
 
 /* What a native app receives as its first argument (and what an EFI

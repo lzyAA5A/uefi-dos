@@ -1124,3 +1124,9 @@ int plat_net_recv(void *buf, int max)
     h_wire_n_rx++;
     return len;
 }
+
+/* The harness has no firmware NIC, so there are only two answers: the synthetic
+ * wire opened (5), or nothing at all (1 = "no card in this machine").  A stage
+ * of 2/3/4 is a real-machine result: the firmware refused. */
+int plat_net_stage(void)   { return h_wire_env() ? 5 : 1; }
+u32 plat_net_status(int which) { (void)which; return 0; }

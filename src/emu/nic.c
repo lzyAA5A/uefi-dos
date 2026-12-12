@@ -786,6 +786,22 @@ int nic_packet_mac(void *mac)
     return 0;
 }
 
+/* Medium + firmware-NIC stage, packed for the DOS API (nic.h documents it).
+ * Guests get this so a native program can say WHERE it is running: the
+ * difference between "your cable" and "the LAN inside the emulator" is the
+ * difference between a real network test and a comforting one. */
+int nic_media_state(void)
+{
+    int m = 0;
+    if (!g_nic_ready) nic_reset();
+    if (g_wire) {
+        m |= 1;
+        if (plat_net_link()) m |= 2;
+    }
+    m |= (plat_net_stage() & 0x3F) << 8;
+    return m;
+}
+
 /* ---- shell support ----------------------------------------------------- */
 static void put_dec(u32 v)
 {
@@ -803,6 +819,26 @@ static void put_hex_byte(u8 v)
     plat_putc(hex[v & 0xF]);
 }
 
+static void put_hex_u32(u32 v)
+{
+    static const char *hex = "0123456789ABCDEF";
+    for (int i = 28; i >= 0; i -= 4) plat_putc(hex[(v >> i) & 0xF]);
+}
+
+/* One line that answers the only question a failed hardware run asks. */
+static const char *stage_text(int st)
+{
+    switch (st) {
+    case 0:  return "not opened yet";
+    case 1:  return "no boot services (host build)";
+    case 2:  return "stage 2: the firmware publishes no EFI_SIMPLE_NETWORK";
+    case 3:  return "stage 3: SNP instance found but incompletely implemented";
+    case 4:  return "stage 4: SNP found but its address is not 6 bytes";
+    case 5:  return "stage 5: opened (Start + Initialize + filters)";
+    default: return "unknown stage";
+    }
+}
+
 void nic_report(void)
 {
     if (!g_nic_ready) nic_reset();
@@ -813,6 +849,17 @@ void nic_report(void)
         plat_puts(plat_net_link() ? "up\n" : "down\n");
     } else {
         plat_puts("virtual LAN inside the emulator\n");
+    }
+    plat_puts("NET: firmware NIC: ");
+    plat_puts(stage_text(plat_net_stage()));
+    if (g_wire) {
+        plat_puts(" (Start=0x");
+        put_hex_u32(plat_net_status(0));
+        plat_puts(" Initialize=0x");
+        put_hex_u32(plat_net_status(1));
+        plat_puts(")\n");
+    } else {
+        plat_puts(" -- nothing on this machine is wired to a NIC\n");
     }
     plat_puts("NET: MAC ");
     for (int i = 0; i < MAC_SIZE; i++) {

@@ -45,7 +45,36 @@ typedef struct net_if {
     unsigned short seq;         /* ICMP sequence counter */
     unsigned short sport;       /* UDP source port counter */
     int have_gw;
+    int medium;                 /* net_medium(); -1 when the service is absent */
 } net_if;
+
+/* ---- where are we actually running? ------------------------------------ *
+ * "network works" means two very different things in the emulator's own LAN
+ * and on a cable, and a test that cannot tell them apart is a test that lies.
+ * net_medium() returns bit 0 = physical wire, bit 1 = link up, and the
+ * firmware-NIC stage in the upper byte (see net_stage_name()). */
+#define NET_MEDIUM_WIRE  0x01
+#define NET_MEDIUM_LINK  0x02
+#define NET_MEDIUM_STAGE(m) (((m) >> 8) & 0x3F)
+
+static __attribute__((unused)) int net_medium(void)
+{
+    if (!g_api || g_api->version < 0x0105u || !g_api->svc->net_media) return -1;
+    return (int)(g_api->svc->net_media() & 0x3FFFu);
+}
+
+static __attribute__((unused)) const char *net_stage_name(int st)
+{
+    switch (st) {
+    case 0:  return "not opened yet";
+    case 1:  return "no boot services (host build)";
+    case 2:  return "the firmware publishes no EFI_SIMPLE_NETWORK";
+    case 3:  return "SNP instance found but incompletely implemented";
+    case 4:  return "SNP found but its address is not 6 bytes";
+    case 5:  return "opened (Start + Initialize + filters)";
+    default: return "unknown";
+    }
+}
 
 /* ---- card access ------------------------------------------------------- */
 static __attribute__((unused)) int net_send(const void *frame, int len)
@@ -165,6 +194,7 @@ static __attribute__((unused)) int net_probe(net_if *ni, net_ip me)
         unsigned short tx, rx, drop, pend;
         g_api->svc->net_info(&tx, &rx, &drop, &pend);
     }
+    ni->medium = net_medium();
     return 0;
 }
 

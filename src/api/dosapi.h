@@ -22,12 +22,13 @@
 
 #include "uefidos.h"
 
-#define DOSAPI_VERSION 0x0104u      /* 1.04: net_mac() -- the card's real address, so a
-                                     * native stack does not have to claim one.
-                                     * 1.03 added net_send/net_recv/net_info/
-                                     * net_reset (the emulated NE2000).  1.02 added
-                                     * find_first/find_next long_name, longname()
-                                     * and cpu_info(). */
+#define DOSAPI_VERSION 0x0105u      /* 1.05: net_media() -- where the card actually is:
+                                     * in-emulator LAN or a physical wire, link state and
+                                     * how far the firmware NIC open got.  1.04 added
+                                     * net_mac() (the card's real address).  1.03 added
+                                     * net_send/net_recv/net_info/net_reset (the emulated
+                                     * NE2000).  1.02 added find_first/find_next
+                                     * long_name, longname() and cpu_info(). */
 
 /* UEFI configuration table GUID -> dosapi_exports */
 #define UEFIDOS_API_GUID { 0x55454449u, 0x2D44, 0x4F53, \
@@ -119,6 +120,17 @@ typedef struct dosapi_services {
      * that was in the request, and the NIC drops a frame addressed to somebody
      * else.  Ask instead of guessing. */
     u16  (*net_mac)(void *mac);
+
+    /* 1.05 (1.23.0): which medium the card is on, as
+     *     bit 0     : 1 = physical wire, 0 = the LAN inside the emulator
+     *     bit 1     : 1 = the medium says the link is up
+     *     bits 8-13 : how far opening the firmware NIC got -- 5 = opened,
+     *                 2 = the firmware publishes no EFI_SIMPLE_NETWORK, 1 = no
+     *                 boot services (host build).  See plat_net_stage().
+     * A test that reports "network OK" from inside the emulator's own LAN has
+     * proved the emulator, not the cable; this is what lets a guest say which
+     * one it is looking at. */
+    u16  (*net_media)(void);
 } dosapi_services;
 
 /* What an EFI application finds under UEFIDOS_API_GUID. */

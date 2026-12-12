@@ -89,15 +89,26 @@ void plat_free_code(void *p, u32 size);
  *   plat_net_mac(mac6)  -> 1 when `mac6` was filled with the card MAC
  *   plat_net_send()     -> 0 on success, -1 on error
  *   plat_net_recv()     -> frame length, 0 = nothing waiting, -1 = error
+ *   plat_net_stage()    -> how far the open got (see below)
+ *   plat_net_status(w)  -> EFI_STATUS of Start (w=0) / Initialize (w=1)
  * Both directions are polled; there is no interrupt path.  The host build
  * reports no wire by default (the virtual LAN stays in charge) but can present
  * a synthetic one with UEFIDOS_WIRE=1, which is how the bridge itself gets
- * tested without hardware. */
+ * tested without hardware.
+ *
+ * plat_net_stage() exists because "no network on real hardware" is otherwise
+ * indistinguishable from "the machine has no card": 1 = no boot services,
+ * 2 = the firmware publishes no EFI_SIMPLE_NETWORK instance (no NIC driver, or
+ * a NIC whose driver is not SNP), 3 = instance found but Start/Initialize/
+ * Transmit/Receive/Mode missing, 4 = hardware address shorter than 6 bytes,
+ * 5 = opened (Start + Initialize + filters done).  0 = not tried yet. */
 int  plat_net_present(void);
 int  plat_net_link(void);
 int  plat_net_mac(u8 *mac6);
 int  plat_net_send(const void *frame, int len);
 int  plat_net_recv(void *buf, int max);
+int  plat_net_stage(void);
+u32  plat_net_status(int which);
 void plat_banner(const char *s);        /* serial/mirror output hook */
 void plat_video_show(const u8 *vram);   /* render emulated 80x25 text screen */
 /* Graphics mode support (INT 10h mode 13h / VESA linear framebuffer).

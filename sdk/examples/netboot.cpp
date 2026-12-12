@@ -10,6 +10,11 @@
  *   3. ARP resolves that router,
  *   4. ICMP echo to the router round-trips, and the card counters move.
  *
+ * It also prints WHERE the card is (DOS API 1.05, svc->net_media): the
+ * in-emulator LAN answers ARP/ping/DHCP all by itself, so a green run there
+ * proves the emulator and not a cable -- the medium line is what tells those
+ * two apart, and a NOTE says so when it is the emulator talking.
+ *
  * Nothing here knows the topology, so the same binary passes on the in-emulator
  * virtual LAN, on the harness's synthetic wire (UEFIDOS_WIRE=1, 192.168.1.0/24)
  * and on a real machine plugged into a home router -- which is the point: those
@@ -88,6 +93,27 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
     put_mac(ni.mac);
     u::puts(have_mac ? "  (from the card)\n" : "  (fallback: no svc->net_mac)\n");
     say_ok("the card reports its own address", have_mac);
+
+    // ---- 1b. which medium, and how far the firmware NIC got --------------
+    // The one line that decides whether this run proved anything: the LAN
+    // inside the emulator answers everything, so passing there proves the
+    // emulator, not your cable.
+    int med = ni.medium;
+    bool med_known = med >= 0;
+    u::puts("       medium: ");
+    if (!med_known) {
+        u::puts("(the service table is older than 1.05, medium unknown)\n");
+    } else if (med & NET_MEDIUM_WIRE) {
+        u::puts("PHYSICAL WIRE -- frames go through the firmware NIC, link ");
+        u::puts((med & NET_MEDIUM_LINK) ? "up\n" : "DOWN\n");
+    } else {
+        u::puts("virtual LAN inside the emulator  <-- NOT your cable\n");
+    }
+    if (med_known) {
+        u::puts("       firmware NIC: ");
+        u::puts(net_stage_name(NET_MEDIUM_STAGE(med)));
+        u::puts("\n");
+    }
 
     unsigned short tx0, rx0, drop0, pend0;
     net_counters(&tx0, &rx0, &drop0, &pend0);
@@ -174,7 +200,16 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
     say_ok("frames went out and came back", tx1 > tx0 && rx1 > rx0);
     say_ok("nothing dropped on the way", drop1 == drop0);
 
+    // ---- 6. what this run actually proved -------------------------------
     u::newline();
+    if (med_known && !(med & NET_MEDIUM_WIRE)) {
+        u::puts("NOTE: this ran on the in-emulator LAN (10.0.2.0/24).  Every check above is\n");
+        u::puts("      real code, but no frame reached a cable.  On a machine whose firmware\n");
+        u::puts("      has a NIC the medium line reads PHYSICAL WIRE and the lease comes from\n");
+        u::puts("      your own router.\n");
+        u::newline();
+    }
+
     u::puts("NETBOOT: ");
     u::putu((unsigned long)g_pass);
     u::puts(" ok, ");

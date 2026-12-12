@@ -402,6 +402,60 @@ count: it is the number that would have shown the throttle.
 waiting for the first caller that is faster than the clock.  Bound the
 *skipped* work, not just the elapsed time.
 
+### The medium line: a green run in the emulator's own LAN proves the emulator
+
+`NETBOOT` asks `svc->net_media()` (new in `DOSAPI_VERSION` 0x0105) where the card
+is and prints it before anything else:
+
+```
+       medium: PHYSICAL WIRE -- frames go through the firmware NIC, link up
+       firmware NIC: opened (Start + Initialize + filters)
+```
+
+or, on a machine whose firmware publishes no NIC:
+
+```
+       medium: virtual LAN inside the emulator  <-- NOT your cable
+       firmware NIC: no boot services (host build)
+```
+
+That second line used to be silent, and the silence was the problem: the
+in-emulator LAN answers ARP, ICMP and DHCP all by itself, so `NETBOOT` printed
+eight `[ok]` lines and an address on a machine with no cable at all.  A test that
+cannot tell the emulator from the wire is a test that lies.  Now it says which
+one it is, and when it is the emulator it adds:
+
+```
+NOTE: this ran on the in-emulator LAN (10.0.2.0/24).  Every check above is
+      real code, but no frame reached a cable.  On a machine whose firmware
+      has a NIC the medium line reads PHYSICAL WIRE and the lease comes from
+      your own router.
+```
+
+`net_media()` packs three answers into one word -- bit 0 wire/virtual, bit 1 link
+up, bits 8-13 the open stage -- because they are always wanted together and a
+service call per bit would be silly.
+
+### `plat_net_stage()`: "no network" is not a diagnosis
+
+The stage is the second half of the same idea.  `plat_net_present()` returning 0
+used to mean *anything*: no boot services, no `EFI_SIMPLE_NETWORK` instance, an
+incomplete protocol, or an address that is not six bytes.  Those need different
+fixes, so `snp_open()` now records where it stopped:
+
+| stage | meaning | what it tells you |
+| --- | --- | --- |
+| 1 | no boot services | host build (the harness) |
+| 2 | `LocateProtocol` found no `EFI_SIMPLE_NETWORK` | the firmware binds no NIC driver, or none of its drivers is SNP-based |
+| 3 | instance found, `Start`/`Initialize`/`Transmit`/`Receive`/`Mode` missing | a probe-only or broken SNP driver |
+| 4 | `HwAddressSize < 6` | not an Ethernet-style address |
+| 5 | opened | `Start` + `Initialize` + filters all returned |
+
+`NET` prints the stage and, when open, the raw `EFI_STATUS` of `Start` and
+`Initialize` (`Start=0x00000000 Initialize=0x00000000` = both `EFI_SUCCESS`).
+This exists because the alternative -- "the network did not work on the laptop"
+-- wastes a round guessing.
+
 ## What is deliberately not done yet
 
 * **A DHCP client on the 16-bit side.**  `NETWIRE.COM` sends a DISCOVER and

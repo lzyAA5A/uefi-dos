@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.22.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.23.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8101,3 +8101,39 @@ Regression evidence for this document: Windows 2.10 still reaches its desktop
 (frames dumped, 672015-byte desktop frames), Windows 2.03 unchanged, `--itest`
 96 passed / 0 failed, `NETPROBE` 6 ok, `NET16` 2 of 2, `NETBOOT` 8 ok on both the
 virtual LAN and the wire.
+
+## Round 85 -- the network test learns to say where it is (1.23.0)
+
+Still not a Windows round.  1.22.0 made `NETBOOT` ask the LAN instead of assuming
+it, which exposed the last way a network test can lie: the LAN *inside the
+emulator* answers ARP, ICMP and DHCP by itself, so on a machine with no cable at
+all `NETBOOT` printed eight `[ok]` lines and a lease.  Everything on that screen
+was true except the thing the reader cares about.
+
+So the service table grew `net_media()` (`DOSAPI_VERSION` 0x0105) and `NETBOOT`
+prints it first:
+
+```
+       medium: PHYSICAL WIRE -- frames go through the firmware NIC, link up
+       firmware NIC: opened (Start + Initialize + filters)
+```
+
+or `virtual LAN inside the emulator  <-- NOT your cable` followed by a NOTE
+spelling out that no frame reached a cable.  The word packs bit 0 (wire/virtual),
+bit 1 (link up) and bits 8-13 (how far opening the firmware NIC got) because all
+three are always wanted together.
+
+The stage is the second half.  `plat_net_present()` returning 0 used to mean *no
+network* for four completely different reasons; `snp_open()` in
+`src/uefi/efi_plat.c` now records which: 1 = no boot services, 2 = the firmware
+publishes no `EFI_SIMPLE_NETWORK` (no NIC driver, or none of them SNP-based),
+3 = instance found but `Start`/`Initialize`/`Transmit`/`Receive`/`Mode` missing,
+4 = hardware address shorter than 6 bytes, 5 = opened.  `NET` prints the stage
+plus the raw `EFI_STATUS` of `Start` and `Initialize`, so a laptop with an
+unbound NIC reports *which* step refused instead of "the network did not work".
+
+Verification for this document: `--itest` 96 passed / 0 failed; `NETBOOT` 8 ok on
+the in-emulator LAN (`10.0.2.15/24`, medium line says virtual + NOTE) and 8 ok on
+the harness wire (`UEFIDOS_WIRE=1`, `192.168.1.50/24`, medium line says PHYSICAL
+WIRE); `NETPROBE` 6 ok; `NET16` 2 of 2; Windows 2.10 still reaches its desktop
+(38 frames of 672015 bytes), Windows 2.03 unchanged.

@@ -2004,6 +2004,9 @@ int plat_cpu_numbers(int *fam, int *mod, int *stp, int *base_mhz, int *cur_mhz)
  * what keeps the in-emulator virtual LAN in charge in the harness. */
 static EFI_SIMPLE_NETWORK *g_snp;      /* opened interface, 0 = none */
 static int      g_snp_tried;           /* 0 = not yet, 1 = open, -1 = absent */
+static int      g_snp_stage;           /* how far snp_open() got, see plat.h */
+static u32      g_snp_start_status;    /* EFI_STATUS from Start() */
+static u32      g_snp_init_status;     /* EFI_STATUS from Initialize() */
 static int      g_snp_hdr = 14;        /* Mode->MediaHeaderSize */
 static u8       g_snp_mac[6];
 static unsigned long g_snp_tx, g_snp_rx, g_snp_tx_err, g_snp_rx_err;
@@ -2021,18 +2024,26 @@ static int snp_open(void)
 {
     void *p = 0;
     EFI_SIMPLE_NETWORK *sn;
+    EFI_STATUS st;
     if (g_snp_tried) return g_snp_tried > 0;
     g_snp_tried = -1;
-    if (!gBS) return 0;
-    if (EFI_ERROR(gBS->LocateProtocol(&gEfiSimpleNetworkProtocolGuid, 0, &p)) || !p)
+    if (!gBS) { g_snp_stage = 1; return 0; }
+    if (EFI_ERROR(gBS->LocateProtocol(&gEfiSimpleNetworkProtocolGuid, 0, &p)) || !p) {
+        g_snp_stage = 2;               /* firmware publishes no SNP instance */
         return 0;
+    }
     sn = (EFI_SIMPLE_NETWORK *)p;
-    if (!sn->Start || !sn->Initialize || !sn->Transmit || !sn->Receive || !sn->Mode)
+    if (!sn->Start || !sn->Initialize || !sn->Transmit || !sn->Receive || !sn->Mode) {
+        g_snp_stage = 3;
         return 0;
-    sn->Start(sn);                     /* EFI_ALREADY_STARTED is fine */
-    sn->Initialize(sn, 0, 0);
+    }
+    st = sn->Start(sn);                /* EFI_ALREADY_STARTED is fine */
+    g_snp_start_status = (u32)(st & 0xFFFFFFFFu);
+    st = sn->Initialize(sn, 0, 0);
+    g_snp_init_status = (u32)(st & 0xFFFFFFFFu);
     if (sn->Mode->HwAddressSize < 6) {
         if (sn->Stop) sn->Stop(sn);
+        g_snp_stage = 4;               /* not an Ethernet-style address */
         return 0;
     }
     snp_mac_copy(g_snp_mac, &sn->Mode->CurrentAddress, 6);
@@ -2046,12 +2057,27 @@ static int snp_open(void)
                            0, 1, 0, 0);
     g_snp = sn;
     g_snp_tried = 1;
+    g_snp_stage = 5;
     return 1;
 }
 
 int plat_net_present(void)
 {
     return snp_open();
+}
+
+/* Why did it not open?  Reported by `NET` and by NETBOOT, so a machine with an
+ * unbound NIC says so instead of quietly falling back to the virtual LAN. */
+int plat_net_stage(void)
+{
+    snp_open();
+    return g_snp_stage;
+}
+
+u32 plat_net_status(int which)
+{
+    snp_open();
+    return which ? g_snp_init_status : g_snp_start_status;
 }
 
 int plat_net_mac(u8 *mac6)

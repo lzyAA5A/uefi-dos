@@ -39,4 +39,10 @@ void nic_packet_reset(void);
  * Returns 0 once the card is up, 1 before that. */
 int  nic_packet_mac(void *mac);
 
+/* Medium and firmware-NIC state, packed for the DOS API's net_media():
+ *   bit 0    : 1 = physical wire, 0 = in-emulator virtual LAN
+ *   bit 1    : 1 = the medium reports the link up
+ *   bits 8-13: plat_net_stage() (5 = firmware NIC opened, 2 = no SNP instance) */
+int  nic_media_state(void);
+
 #endif
