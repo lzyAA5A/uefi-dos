@@ -77,6 +77,23 @@ void plat_free(void *p);
  * readable, writable and executable.  plat_free_code takes the same size. */
 void *plat_alloc_code(u32 size);
 void plat_free_code(void *p, u32 size);
+/* ---- physical wire (firmware NIC) -------------------------------------- *
+ * The emulated NE2000 becomes a real card when the firmware publishes an
+ * EFI_SIMPLE_NETWORK_PROTOCOL: plat_net_present() opens it once (Start +
+ * Initialize + receive filters), and frames then travel to and from the
+ * physical LAN instead of the in-emulator virtual LAN.  Ethernet frames are
+ * handed over whole, 14-byte header included, exactly as SNP wants them.
+ *
+ *   plat_net_present()  -> 1 when a firmware NIC was opened
+ *   plat_net_mac(mac6)  -> 1 when `mac6` was filled with the card MAC
+ *   plat_net_send()     -> 0 on success, -1 on error
+ *   plat_net_recv()     -> frame length, 0 = nothing waiting, -1 = error
+ * Both directions are polled; there is no interrupt path.  The host build
+ * returns 0 from plat_net_present(), so the virtual LAN stays in charge there. */
+int  plat_net_present(void);
+int  plat_net_mac(u8 *mac6);
+int  plat_net_send(const void *frame, int len);
+int  plat_net_recv(void *buf, int max);
 void plat_banner(const char *s);        /* serial/mirror output hook */
 void plat_video_show(const u8 *vram);   /* render emulated 80x25 text screen */
 /* Graphics mode support (INT 10h mode 13h / VESA linear framebuffer).

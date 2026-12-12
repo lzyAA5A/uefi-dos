@@ -175,6 +175,80 @@ all agree.  Two bugs came out of writing it:
    hdr=....  read=....`) is what showed it, and it is worth keeping —
    `hdr=01474000 read=003C` is the whole ring handshake in one line.
 
+## The wire: bridging the card to the firmware's NIC (1.20.0)
+
+Everything above runs on a virtual LAN inside the emulator.  Since 1.20.0 the
+same card model can put frames on the *physical* wire when the firmware
+publishes an `EFI_SIMPLE_NETWORK_PROTOCOL`:
+
+| `src/plat.h` hook | UEFI (`uefi/efi_plat.c`) | host (`host/host_plat.c`) |
+| --- | --- | --- |
+| `int plat_net_present(void)` | `LocateProtocol(EFI_SIMPLE_NETWORK_PROTOCOL_GUID)` + `Start()` + `Initialize(0,0)` + `ReceiveFilters(UNICAST\|MULTICAST\|BROADCAST)` | returns 0 |
+| `int plat_net_mac(u8 mac6[6])` | `Mode->CurrentAddress` | returns 0 |
+| `int plat_net_send(const void *, int)` | `GetStatus()` drain, copy into an aligned staging buffer, `Transmit(HeaderSize, len)` | returns -1 |
+| `int plat_net_recv(void *, int)` | `Receive()` into an aligned staging buffer; `EFI_NOT_READY` means 0 | returns -1 |
+
+`emu/nic.c` decides once per reset (`nic_reset()` -> `nic_pick_media()`): with a
+firmware NIC the card is *wired* -- `g_wire` becomes 1, the card's MAC becomes the
+hardware MAC, `nic_do_transmit()` / `nic_packet_send()` call `plat_net_send()`
+instead of `vnet_send()`, and `nic_wire_poll()` moves received frames into the
+ring with `nic_ring_put()`.  The poll runs from every NIC port access, every
+`INT 7Fh` call and every `svc->net_recv`, and `plat_ticks_ms()` throttles it to one
+`Receive()` per millisecond so a guest hammering the data port cannot turn every
+port read into a firmware call.  In that mode the in-emulator LAN answers nothing
+(`NET` says which medium is live); the host build has no firmware to ask, so the
+harness keeps the virtual LAN and both media share the same code path.
+
+## A DHCP server on the virtual LAN (1.20.0)
+
+The virtual LAN answers UDP port 67 the way QEMU's user-mode network does: a
+broadcast DISCOVER (`op=1`, magic cookie `63 82 53 63`, option 53 = 1) comes back
+as an OFFER with `yiaddr` 10.0.2.15, option 1 `255.255.255.0`, option 3 router
+10.0.2.2, option 6 DNS 10.0.2.2, option 54 server id 10.0.2.2 and option 51 lease
+86400 s, addressed to the client's MAC with a broadcast destination.
+
+That makes a DHCP client an *address-independent* test: no static address, no
+gateway and no knowledge of the LAN -- so the same program exercises TX and RX in
+the harness and on a real wire, where a real server (or none at all) is waiting.
+
+## `NETWIRE.COM` -- the DHCP DISCOVER test (1.20.0)
+
+`tools/netwire.asm` (built by `build/mknetwire.ps1`, and as part of
+`build/mkbench.ps1`) assembles Ethernet + IPv4 + UDP + BOOTP byte by byte, sends
+the DISCOVER through `INT 7Fh AH=02`, and polls `AH=03` once per BIOS timer tick
+(~3 s) until an OFFER arrives, then prints the offered address, mask, router and
+DNS.  Harness output:
+
+```text
+netwire: card MAC 52:54:46:44:4F:53
+netwire: broadcasting DHCP DISCOVER, 0156 bytes
+netwire: frame accepted by the driver, waiting for an OFFER
+netwire: DHCP OFFER received
+netwire:   transaction id 44494655
+netwire:   your address   10.0.2.15
+netwire:   subnet mask    255.255.255.0
+netwire:   router         10.0.2.2
+netwire:   dns            10.0.2.2
+netwire: [ok] DISCOVER -> OFFER: the card transmitted and received
+```
+
+On hardware the addresses are that LAN's, and `NET` afterwards reports
+`media: physical wire` plus the wire frame counters.  A wire without a DHCP server
+answers nothing, which is *not* proof of failure -- pair the tool with the
+transmit/receive counters.
+
+## Two bugs the DHCP test found (1.20.0)
+
+1. `ring_pop()` in `emu/nic.c` returned `u8`, and `INT 7Fh AH=03` copied that
+   value as the frame length: any frame longer than 255 bytes was truncated to
+   `len & 0xFF` (a 322-byte DHCP OFFER arrived as 66 bytes and was rejected).
+   `NET16` had only ever exchanged 60-byte frames, so the packet driver looked
+   correct.  The pop now returns `int`.
+2. In `tools/netwire.asm`, mixing `INT 10h AH=0Eh` with `INT 21h AH=09` printed
+   the two halves of a line on different cursor rows (and `put_hex8` clobbered
+   `CX`, the loop counter).  Every value is now formatted into a buffer and
+   printed with a single DOS write.
+
 ## What is deliberately not done yet
 
 * **Bridging to the real wire.**  The firmware already has `SNP` (raw Ethernet

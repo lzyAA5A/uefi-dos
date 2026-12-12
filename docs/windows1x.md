@@ -8022,3 +8022,37 @@ regression re-run on the same build: 2.10 still reaches its desktop
 are byte-for-byte the same size as 1.18.0 (BOOTX64.EFI 310226 B, BOOTIA32.EFI
 302734 B): all fifteen serviced vectors fit in one 16-bit mask test, so adding
 `0x7F` to it costs nothing.
+
+## Round 82 -- the card reaches the real wire, and a DHCP client proves it (1.20.0)
+
+The emulated NE2000 can now be backed by the firmware's own NIC.  `src/plat.h`
+grew four hooks (`plat_net_present` / `plat_net_mac` / `plat_net_send` /
+`plat_net_recv`); `uefi/efi_plat.c` implements them over
+`EFI_SIMPLE_NETWORK_PROTOCOL` (Start, `Initialize(0,0)`, receive filters,
+`Transmit` with `HeaderSize` = 14, polled `Receive` into aligned staging
+buffers), and `host/host_plat.c` answers "no wire" so the harness keeps its
+virtual LAN.  `emu/nic.c` picks the medium once per reset
+(`nic_pick_media()`), relays TX through `plat_net_send()`, and moves received
+frames into the ring from `nic_wire_poll()` -- one `Receive()` per millisecond,
+driven from every NIC port access, every `INT 7Fh` call and every
+`svc->net_recv`.
+
+The virtual LAN also gained a DHCP server (UDP 67 -> OFFER 10.0.2.15/24, router
+and DNS 10.0.2.2, lease 86400 s), the QEMU-parity hand-out that makes a DHCP
+client an address-independent test: no static address is needed, so one program
+proves TX and RX in the harness and on a real LAN.
+
+`tools/netwire.asm` -> `NETWIRE.COM` (4132 bytes) is that program: it builds
+Ethernet/IPv4/UDP/BOOTP by hand, broadcasts a DISCOVER through `INT 7Fh AH=02`,
+polls `AH=03` once per BIOS timer tick and prints the offered address, mask,
+router and DNS.  Harness run: OFFER of 10.0.2.15 / 255.255.255.0 / 10.0.2.2 /
+10.0.2.2, `[ok] DISCOVER -> OFFER`.
+
+Writing it found a real defect in the packet driver: `ring_pop()` returned `u8`,
+so `INT 7Fh AH=03` truncated every frame longer than 255 bytes -- the 322-byte
+OFFER arrived as 66 and was rejected.  `NET16` had only ever exchanged 60-byte
+frames, which is why the bug survived.  The pop now returns `int`.
+
+Regressions: `--itest` 96 passed / 0 failed, `NET16` 2 of 2, `NETPROBE` 6 ok /
+0 failed, Windows 2.10 still reaches its desktop with a legible file list and
+the pointer at 320,100.  `BOOTX64.EFI` 313822 B, `BOOTIA32.EFI` 306757 B.

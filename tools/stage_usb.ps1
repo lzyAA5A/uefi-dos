@@ -39,7 +39,7 @@ foreach ($pair in @(@('W101', $w101), @('W104', $w104), @('W203', $w203), @('W21
 }
 
 # --- tools ------------------------------------------------------------------
-$tools = @('AUTOBANC.COM', 'XMSTEST.COM', 'NET16.COM','WINBENCH.EXE', 'ARENA.COM', 'EGATEST.COM', 'INFO.COM', 'CAL.COM', 'SUM.COM', 'HEX.COM',
+$tools = @('AUTOBANC.COM', 'XMSTEST.COM', 'NET16.COM', 'NETWIRE.COM','WINBENCH.EXE', 'ARENA.COM', 'EGATEST.COM', 'INFO.COM', 'CAL.COM', 'SUM.COM', 'HEX.COM',
            'CLOCK.COM', 'HELLO.COM', 'MOUSETST.COM', 'CGATEST.COM', 'CGATEXT.COM',
            'VRAM.COM', 'VESATEST.COM', 'GFXTEST.COM', 'KEYTEST.COM', 'DOS4TEST.COM')
 foreach ($t in $tools) {
@@ -66,7 +66,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.19.0 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.20.0 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
@@ -237,6 +237,10 @@ $readme = @(
     '          the ring through BNRY/CURR) and once through the INT 7Fh packet',
     '          driver.  Both send a real ICMP echo to 10.0.2.2 and check the',
     '          reply that comes back: "checks passed 0002 of 2".',
+    '          NETWIRE.COM broadcasts a DHCP DISCOVER and prints the OFFER it',
+    '          gets back -- no static IP needed, so on a machine whose',
+    '          firmware has a NIC the frame really leaves through it.  NET',
+    '          says which medium is live: "virtual LAN" or "physical wire".',
     '  clock   CLOCK measures the platform clock against the firmware own',
     '          Stall() -- if a guest clock ever misbehaves (a benchmark never',
     '          filling its window, a clock applet that sits there), run this',

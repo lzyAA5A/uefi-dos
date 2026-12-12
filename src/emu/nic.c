@@ -86,6 +86,19 @@ static int g_nic_ready;
 
 static const u8 g_host_mac[MAC_SIZE] = {0x52, 0x55, 0x44, 0x4F, 0x53, 0x01};
 
+/* ---- physical wire ----------------------------------------------------- *
+ * When the firmware publishes an EFI_SIMPLE_NETWORK_PROTOCOL the card stops
+ * being virtual: frames leave through plat_net_send() and arrive through
+ * plat_net_recv(), and the in-emulator LAN (ARP/ICMP/UDP/DHCP answers) stays
+ * out of the way.  The choice is made once, on the first reset, because that
+ * is where plat_net_mac() hands over the hardware address. */
+static int  g_wire;                  /* 1 = the firmware NIC is the wire */
+static u32  g_wire_poll_ms;          /* plat_ticks_ms() of the last poll */
+static int  g_wire_polled;           /* 1 once g_wire_poll_ms is meaningful */
+static unsigned long g_wire_tx, g_wire_rx, g_wire_tx_err, g_wire_rx_err;
+static unsigned long g_dhcp_rx;
+static u8   g_wire_buf[1514];
+
 /* ---- helpers ----------------------------------------------------------- */
 /* The NE2000 ring header is little-endian (DP8390 datasheet); every field in
  * ARP/IPv4/ICMP/UDP on the wire is big-endian.  Two pairs, no ambiguity. */
@@ -118,6 +131,17 @@ static void mem_copy(void *dst, const void *src, int n)
     u8 *d = (u8 *)dst;
     const u8 *s = (const u8 *)src;
     for (int i = 0; i < n; i++) d[i] = s[i];
+}
+
+/* Decide, once, whether this card is virtual or wired to the firmware NIC. */
+static void nic_pick_media(void)
+{
+    u8 mac[MAC_SIZE];
+    g_wire = 0;
+    if (plat_net_present() && plat_net_mac(mac)) {
+        mem_copy(g_par, mac, MAC_SIZE);
+        g_wire = 1;
+    }
 }
 
 /* ---- ring buffer ------------------------------------------------------- */
@@ -163,11 +187,118 @@ static void nic_ring_put(const u8 *frame, int len)
     g_rx_bytes += (unsigned long)len;
 }
 
-/* ---- the virtual LAN --------------------------------------------------- */
-static void vnet_send(const u8 *frame, int len)
+/* Move whatever the wire has waiting into the ring.  Throttled to one poll per
+ * millisecond: a guest that hammers the data port in a tight loop must not turn
+ * every port read into a firmware call. */
+static void nic_wire_poll(void)
+{
+    if (!g_wire || !g_nic_ready) return;
+    u32 now = (u32)plat_ticks_ms();
+    if (g_wire_polled && now == g_wire_poll_ms) return;
+    g_wire_poll_ms = now;
+    g_wire_polled = 1;
+    for (int i = 0; i < 8; i++) {
+        int n = plat_net_recv(g_wire_buf, (int)sizeof g_wire_buf);
+        if (n == 0) break;
+        if (n < 0) { g_wire_rx_err++; break; }
+        g_wire_rx++;
+        nic_ring_put(g_wire_buf, n);
+    }
+}
+
+static void nic_tx_record(const u8 *frame, int len)
 {
     g_last_tx_len = len;
     for (int i = 0; i < 32 && i < len; i++) g_last_tx[i] = frame[i];
+}
+
+/* ---- DHCP server for the virtual LAN ----------------------------------- *
+ * A DISCOVER is answered with an OFFER of 10.0.2.15/24, gateway and DNS
+ * 10.0.2.2 -- exactly what QEMU's user-mode network hands out.  That makes a
+ * DHCP client a test that is address-independent: it works in the harness, it
+ * works on a wire that has a real server, and it fails loudly when a wire has
+ * no server at all.  Returns the reply length, or 0 when not a DISCOVER. */
+static int vnet_dhcp(const u8 *frame, int len, u8 *reply)
+{
+    if (len < 14 + 20 + 8 + 240) return 0;
+    const u8 *ip = frame + 14;
+    if ((ip[0] >> 4) != 4 || ip[9] != 17) return 0;
+    int ihl = (ip[0] & 0x0F) * 4;
+    if (ihl < 20) return 0;
+    const u8 *udp = ip + ihl;
+    if (rd16be(udp + 2) != 67) return 0;             /* DHCP server port */
+    const u8 *b = udp + 8;
+    int blen = (int)rd16be(udp + 4) - 8;
+    if (blen < 244) return 0;
+    if (b[0] != 1) return 0;                         /* BOOTREQUEST */
+    if (b[236] != 0x63 || b[237] != 0x82 || b[238] != 0x53 || b[239] != 0x63)
+        return 0;                                    /* no DHCP magic cookie */
+    /* option 53 == 1 (DISCOVER) somewhere in the option list */
+    int discover = 0;
+    for (int i = 240; i + 1 < blen && i < 400; ) {
+        u8 c = b[i];
+        if (c == 255) break;
+        if (c == 0) { i++; continue; }
+        int l = b[i + 1];
+        if (c == 53 && l >= 1 && i + 2 < blen && b[i + 2] == 1) discover = 1;
+        i += 2 + l;
+    }
+    if (!discover) return 0;
+
+    const int ylen = 280;                            /* BOOTP body incl. options */
+    mem_copy(reply, frame + 6, 6);                   /* dst = the client */
+    mem_copy(reply + 6, g_host_mac, 6);
+    wr16be(reply + 12, 0x0800);
+    u8 *o = reply + 14;                              /* IPv4 */
+    u8 *u = o + 20;                                  /* UDP */
+    u8 *d = u + 8;                                   /* BOOTP + DHCP */
+    for (int i = 0; i < 14 + 20 + 8 + ylen - 14; i++) reply[14 + i] = 0;
+    o[0] = 0x45;
+    wr16be(o + 2, (u16)(20 + 8 + ylen));
+    wr16be(o + 6, 0x4000);                           /* don't fragment */
+    o[8] = 64;
+    o[9] = 17;
+    o[12] = VNET_GUEST_IP0; o[13] = VNET_GUEST_IP1;  /* src = server 10.0.2.2 */
+    o[14] = VNET_GUEST_IP2; o[15] = VNET_HOST_IP3;
+    o[16] = o[17] = o[18] = o[19] = 0xFF;            /* dst = broadcast */
+    wr16be(o + 10, ip_checksum(o, 20));
+    wr16be(u, 67);
+    wr16be(u + 2, 68);
+    wr16be(u + 4, (u16)(8 + ylen));
+    wr16be(u + 6, 0);                                /* UDP checksum not used */
+    d[0] = 2;                                        /* BOOTREPLY */
+    d[1] = 1;                                        /* Ethernet */
+    d[2] = 6;                                        /* address length */
+    mem_copy(d + 4, b + 4, 4);                       /* xid: same transaction */
+    mem_copy(d + 10, b + 10, 2);                     /* flags (broadcast bit) */
+    d[16] = VNET_GUEST_IP0; d[17] = VNET_GUEST_IP1;  /* yiaddr = the offer */
+    d[18] = VNET_GUEST_IP2; d[19] = VNET_GUEST_IP3;
+    d[20] = VNET_GUEST_IP0; d[21] = VNET_GUEST_IP1;  /* siaddr = server id */
+    d[22] = VNET_GUEST_IP2; d[23] = VNET_HOST_IP3;
+    mem_copy(d + 28, b + 28, 16);                    /* chaddr */
+    d[236] = 0x63; d[237] = 0x82; d[238] = 0x53; d[239] = 0x63;
+    int k = 240;
+    d[k++] = 53; d[k++] = 1; d[k++] = 2;             /* DHCP OFFER */
+    d[k++] = 54; d[k++] = 4;                         /* server identifier */
+    d[k++] = VNET_GUEST_IP0; d[k++] = VNET_GUEST_IP1;
+    d[k++] = VNET_GUEST_IP2; d[k++] = VNET_HOST_IP3;
+    d[k++] = 1; d[k++] = 4;                          /* subnet mask */
+    d[k++] = 255; d[k++] = 255; d[k++] = 255; d[k++] = 0;
+    d[k++] = 3; d[k++] = 4;                          /* router */
+    d[k++] = VNET_GUEST_IP0; d[k++] = VNET_GUEST_IP1;
+    d[k++] = VNET_GUEST_IP2; d[k++] = VNET_HOST_IP3;
+    d[k++] = 6; d[k++] = 4;                          /* DNS */
+    d[k++] = VNET_GUEST_IP0; d[k++] = VNET_GUEST_IP1;
+    d[k++] = VNET_GUEST_IP2; d[k++] = VNET_HOST_IP3;
+    d[k++] = 51; d[k++] = 4;                         /* lease time 86400 s */
+    d[k++] = 0; d[k++] = 1; d[k++] = 0x51; d[k++] = 0x80;
+    d[k++] = 255;                                    /* end of options */
+    return 14 + 20 + 8 + ylen;
+}
+
+/* ---- the virtual LAN --------------------------------------------------- */
+static void vnet_send(const u8 *frame, int len)
+{
     if (len < 42) return;                       /* pad short frames */
     if (len > 1514) return;
 
@@ -212,6 +343,8 @@ static void vnet_send(const u8 *frame, int len)
             const u8 *dst = ip + 16;
             int to_host = (dst[0] == VNET_GUEST_IP0 && dst[1] == VNET_GUEST_IP1 &&
                            dst[2] == VNET_GUEST_IP2 && dst[3] == VNET_HOST_IP3);
+            int to_bcast = (dst[0] == 255 && dst[1] == 255 &&
+                            dst[2] == 255 && dst[3] == 255);
             if (proto == 1 && to_host && tot >= ihl + 8) {   /* ICMP */
                 const u8 *icmp = ip + ihl;
                 g_icmp_rx++;
@@ -232,11 +365,14 @@ static void vnet_send(const u8 *frame, int len)
                     wr16be(oc + 2, ip_checksum(oc, tot - ihl));
                     rlen = 14 + tot;
                 }
-            } else if (proto == 17 && to_host && tot >= ihl + 8) {  /* UDP */
-                const u8 *udp = ip + ihl;
+            } else if (proto == 17 && (to_host || to_bcast) && tot >= ihl + 8) {
+                const u8 *udp = ip + ihl;                    /* UDP */
                 u16 dport = rd16be(udp + 2);
                 g_udp_rx++;
-                if (dport == 7) {                            /* echo service */
+                if (dport == 67) {                           /* DHCP server port */
+                    g_dhcp_rx++;
+                    rlen = vnet_dhcp(frame, len, reply);
+                } else if (to_host && dport == 7) {          /* echo service */
                     mem_copy(reply, g_host_mac, 6);
                     mem_copy(reply + 6, g_par, 6);
                     wr16be(reply + 12, 0x0800);
@@ -283,7 +419,19 @@ static void nic_do_transmit(void)
         return;
     }
     const u8 *frame = g_mem + (at - NIC_MEM);
-    vnet_send(frame, len);
+    nic_tx_record(frame, len);
+    if (g_wire) {
+        if (plat_net_send(frame, len) != 0) {
+            g_wire_tx_err++;
+            g_dropped++;
+            g_isr |= ISR_TXE;
+            g_cr = (u8)((g_cr & CR_PS) | CR_START);
+            return;
+        }
+        g_wire_tx++;
+    } else {
+        vnet_send(frame, len);
+    }
     g_tx_frames++;
     g_tx_bytes += (unsigned long)len;
     g_isr |= ISR_PTX;
@@ -425,6 +573,8 @@ void nic_reset(void)
     g_rbcr = 0;
     g_dma_dir = 0;
     g_dma_pos = 0;
+    nic_pick_media();                /* virtual LAN or the firmware NIC */
+    g_wire_polled = 0;
     g_nic_ready = 1;
     for (int i = 0; i < 8; i++) g_mar[i] = 0xFF;
     for (u32 i = 0; i < NIC_MEM_SZ; i++) g_mem[i] = 0;
@@ -438,6 +588,7 @@ int nic_in_port(u16 port, u16 *out)
 {
     if (port < NIC_BASE || port > NIC_BASE + 0x1F) return 0;
     if (!g_nic_ready) nic_reset();
+    nic_wire_poll();
     u16 off = (u16)(port - NIC_BASE);
     if (off == 0x10) {
         int handled = 0;
@@ -457,6 +608,7 @@ int nic_out_port(u16 port, u16 val)
 {
     if (port < NIC_BASE || port > NIC_BASE + 0x1F) return 0;
     if (!g_nic_ready) nic_reset();
+    nic_wire_poll();
     u16 off = (u16)(port - NIC_BASE);
     if (off == 0x10) {
         int handled = 0;
@@ -481,7 +633,7 @@ int nic_out_port(u16 port, u16 val)
  *                          CX=dropped, DX=1 when the ring holds data
  *   AH=05  ring state   -> AX=BNRY, BX=CURR, CX=PSTART, DX=PSTOP (diagnostics)
  */
-static u8 ring_pop(u8 *dst, int max)
+static int ring_pop(u8 *dst, int max)
 {
     if (!g_nic_ready || g_bnry == g_cur) return 0;
     u16 at = (u16)(g_bnry << 8);
@@ -502,13 +654,14 @@ static u8 ring_pop(u8 *dst, int max)
     mem_copy(dst, h + 4, len);
     g_bnry = (u8)next;
     if (g_bnry == g_cur) g_isr &= (u8)~ISR_PRX;
-    return (u8)len;
+    return len;
 }
 
 void int7f_handler(Emu *e)
 {
     u8 fn = (u8)(e->ax >> 8);
     if (!g_nic_ready) nic_reset();
+    nic_wire_poll();
     switch (fn) {
     case 0x00:
         e->ax = 0x7F01;
@@ -533,7 +686,7 @@ void int7f_handler(Emu *e)
         u8 frame[1514];
         int max = (int)e->cx;
         if (max <= 0 || max > 1514) max = 1514;
-        u8 len = ring_pop(frame, max);
+        int len = ring_pop(frame, max);
         if (len) {
             for (int i = 0; i < len; i++) emu_wb(e, e->es, (u16)(e->di + i), frame[i]);
             e->ax = len;
@@ -568,9 +721,15 @@ int nic_packet_send(const void *frame, int len)
 {
     if (!g_nic_ready) nic_reset();
     if (len < 14 || len > 1514) return -1;
+    nic_tx_record((const u8 *)frame, len);
+    if (g_wire) {
+        if (plat_net_send(frame, len) != 0) { g_wire_tx_err++; g_dropped++; return -1; }
+        g_wire_tx++;
+    } else {
+        vnet_send((const u8 *)frame, len);
+    }
     g_tx_frames++;
     g_tx_bytes += (unsigned long)len;
-    vnet_send((const u8 *)frame, len);
     return 0;
 }
 
@@ -578,9 +737,10 @@ int nic_packet_recv(void *buf, int max)
 {
     if (!g_nic_ready) nic_reset();
     if (max <= 0) return 0;
+    nic_wire_poll();
     u8 tmp[1514];
     if (max > 1514) max = 1514;
-    u8 len = ring_pop(tmp, max);
+    int len = ring_pop(tmp, max);
     if (!len) return 0;
     mem_copy(buf, tmp, len);
     return (int)len;
@@ -622,13 +782,28 @@ void nic_report(void)
 {
     if (!g_nic_ready) nic_reset();
     plat_puts("NET: NE2000 (DP8390) at I/O 300h, no IRQ, polling\n");
+    plat_puts("NET: media: ");
+    plat_puts(g_wire ? "physical wire -- frames are relayed by the firmware NIC\n"
+                     : "virtual LAN inside the emulator\n");
     plat_puts("NET: MAC ");
     for (int i = 0; i < MAC_SIZE; i++) {
         put_hex_byte(g_par[i]);
         if (i + 1 < MAC_SIZE) plat_putc(':');
     }
-    plat_puts("\nNET: virtual LAN 10.0.2.0/24 -- guest .15, gateway .2, echo");
-    plat_puts(" (ARP/ICMP/UDP:7 answer inside the emulator)\n");
+    if (g_wire) {
+        plat_puts("\nNET: wire frames tx ");
+        put_dec((u32)g_wire_tx);
+        plat_puts(" rx ");
+        put_dec((u32)g_wire_rx);
+        plat_puts(", errors tx ");
+        put_dec((u32)g_wire_tx_err);
+        plat_puts(" rx ");
+        put_dec((u32)g_wire_rx_err);
+        plat_puts("\n");
+    } else {
+        plat_puts("\nNET: virtual LAN 10.0.2.0/24 -- guest .15, gateway .2, echo");
+        plat_puts(" (ARP/ICMP/UDP:7) and a DHCP server (UDP:67)\n");
+    }
     plat_puts("NET: tx ");
     put_dec((u32)g_tx_frames);
     plat_puts(" frames / ");

@@ -28,6 +28,11 @@ EFI_GUID gEfiSimplePointerProtocolGuid = {
 EFI_GUID gEfiAbsolutePointerProtocolGuid = {
     0x8D59D32B, 0xC655, 0x4AE9, { 0x9B, 0x15, 0xF2, 0x59, 0x04, 0x99, 0x2A, 0x43 }
 };
+/* EFI_SIMPLE_NETWORK_PROTOCOL_GUID (UEFI 2.x 24.1): the firmware's own NIC
+ * driver -- used to put the emulated NE2000 on the physical wire */
+EFI_GUID gEfiSimpleNetworkProtocolGuid = {
+    0xA19832B9, 0xAC25, 0x11D3, { 0x9A, 0x2D, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D }
+};
 
 EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table)
 {

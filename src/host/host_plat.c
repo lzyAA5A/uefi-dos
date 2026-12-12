@@ -873,3 +873,13 @@ int plat_cpu_numbers(int *fam, int *mod, int *stp, int *base_mhz, int *cur_mhz)
     *base_mhz = 0; *cur_mhz = 0;
     return 0;
 }
+
+/* ---- physical wire ----------------------------------------------------- *
+ * The harness has no firmware to ask for a NIC, so the emulated card stays on
+ * the in-emulator virtual LAN (10.0.2.0/24 with an ARP/ICMP/UDP:7/DHCP
+ * server).  That is deliberate: a test that passes here is testing the same
+ * code path a wired build uses, just with the other medium. */
+int plat_net_present(void) { return 0; }
+int plat_net_mac(u8 *mac6) { (void)mac6; return 0; }
+int plat_net_send(const void *frame, int len) { (void)frame; (void)len; return -1; }
+int plat_net_recv(void *buf, int max) { (void)buf; (void)max; return -1; }

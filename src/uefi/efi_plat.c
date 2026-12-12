@@ -1991,3 +1991,114 @@ int plat_cpu_numbers(int *fam, int *mod, int *stp, int *base_mhz, int *cur_mhz)
     *base_mhz = (int)base; *cur_mhz = (int)cur;
     return 0;
 }
+
+/* ---- physical wire: EFI_SIMPLE_NETWORK_PROTOCOL ------------------------- *
+ * The emulated NE2000 turns into a real card as soon as the firmware has a NIC
+ * driver: Start() + Initialize(0,0) + receive filters, then frames are copied
+ * in and out of the firmware's buffers.  Everything is polled -- the card model
+ * in emu/nic.c has no IRQ line, so nic_wire_poll() drives Receive() and the
+ * guest's own loop drives Transmit().  Both directions go through aligned
+ * staging buffers because the firmware DMAs in and out of them.
+ *
+ * The host build does not implement these (host_plat.c returns 0), which is
+ * what keeps the in-emulator virtual LAN in charge in the harness. */
+static EFI_SIMPLE_NETWORK *g_snp;      /* opened interface, 0 = none */
+static int      g_snp_tried;           /* 0 = not yet, 1 = open, -1 = absent */
+static int      g_snp_hdr = 14;        /* Mode->MediaHeaderSize */
+static u8       g_snp_mac[6];
+static unsigned long g_snp_tx, g_snp_rx, g_snp_tx_err, g_snp_rx_err;
+
+static u8 g_snp_tx_buf[1600] __attribute__((aligned(64)));
+static u8 g_snp_rx_buf[1600] __attribute__((aligned(64)));
+
+static void snp_mac_copy(u8 *dst, EFI_MAC_ADDRESS *src, int n)
+{
+    if (!dst || !src) return;
+    for (int i = 0; i < n && i < 6; i++) dst[i] = src->Addr[i];
+}
+
+static int snp_open(void)
+{
+    void *p = 0;
+    EFI_SIMPLE_NETWORK *sn;
+    if (g_snp_tried) return g_snp_tried > 0;
+    g_snp_tried = -1;
+    if (!gBS) return 0;
+    if (EFI_ERROR(gBS->LocateProtocol(&gEfiSimpleNetworkProtocolGuid, 0, &p)) || !p)
+        return 0;
+    sn = (EFI_SIMPLE_NETWORK *)p;
+    if (!sn->Start || !sn->Initialize || !sn->Transmit || !sn->Receive || !sn->Mode)
+        return 0;
+    sn->Start(sn);                     /* EFI_ALREADY_STARTED is fine */
+    sn->Initialize(sn, 0, 0);
+    if (sn->Mode->HwAddressSize < 6) {
+        if (sn->Stop) sn->Stop(sn);
+        return 0;
+    }
+    snp_mac_copy(g_snp_mac, &sn->Mode->CurrentAddress, 6);
+    g_snp_hdr = (int)sn->Mode->MediaHeaderSize;
+    if (g_snp_hdr <= 0 || g_snp_hdr > 32) g_snp_hdr = 14;
+    if (sn->ReceiveFilters)
+        sn->ReceiveFilters(sn,
+                           EFI_SIMPLE_NETWORK_RECEIVE_UNICAST |
+                           EFI_SIMPLE_NETWORK_RECEIVE_MULTICAST |
+                           EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST,
+                           0, 1, 0, 0);
+    g_snp = sn;
+    g_snp_tried = 1;
+    return 1;
+}
+
+int plat_net_present(void)
+{
+    return snp_open();
+}
+
+int plat_net_mac(u8 *mac6)
+{
+    if (!mac6 || !snp_open()) return 0;
+    for (int i = 0; i < 6; i++) mac6[i] = g_snp_mac[i];
+    return 1;
+}
+
+int plat_net_send(const void *frame, int len)
+{
+    if (!snp_open() || !frame || len < g_snp_hdr || len > 1514) return -1;
+    /* Some firmware keeps the previous transmit buffer busy until GetStatus()
+     * reports completion; drain it first so Transmit() does not fail with
+     * EFI_NOT_READY in the middle of a burst. */
+    if (g_snp->GetStatus) {
+        UINT32 istat = 0;
+        void *txbuf = 0;
+        g_snp->GetStatus(g_snp, &istat, &txbuf);
+    }
+    for (int i = 0; i < len; i++)
+        g_snp_tx_buf[i] = ((const u8 *)frame)[i];
+    EFI_STATUS s = g_snp->Transmit(g_snp, (UINTN)g_snp_hdr, (UINTN)len,
+                                   g_snp_tx_buf, 0, 0, 0);
+    if (EFI_ERROR(s)) {
+        g_snp_tx_err++;
+        return -1;
+    }
+    g_snp_tx++;
+    return 0;
+}
+
+int plat_net_recv(void *buf, int max)
+{
+    if (!snp_open() || !buf || max <= 0) return -1;
+    UINTN hdr = (UINTN)g_snp_hdr;
+    UINTN sz = (UINTN)(max < (int)sizeof g_snp_rx_buf ? max : (int)sizeof g_snp_rx_buf);
+    EFI_STATUS s = g_snp->Receive(g_snp, &hdr, &sz, g_snp_rx_buf, 0, 0, 0);
+    if (s == EFI_NOT_READY) return 0;
+    if (EFI_ERROR(s)) {
+        g_snp_rx_err++;
+        return -1;
+    }
+    if (sz == 0) return 0;             /* transmit-completed notification */
+    if ((int)sz > max) sz = (UINTN)max;
+    for (UINTN i = 0; i < sz; i++)
+        ((u8 *)buf)[i] = g_snp_rx_buf[i];
+    g_snp_rx++;
+    return (int)sz;
+}

@@ -476,4 +476,80 @@ typedef struct {
 
 #define DEVICE_PATH_END       0x7f
 
+/* ---- simple network protocol (UEFI 2.x 24.1): the physical wire ---------- *
+ * Only the members we call are meaningful; the layout is exact because the
+ * firmware owns the structure.  EFI_MAC_ADDRESS is a 32-byte union, so the
+ * embedded copies in EFI_SIMPLE_NETWORK_MODE must be 32 bytes each or every
+ * field after them shifts. */
+#define MAX_MCAST_FILTER_CNT 16
+
+#define EFI_SIMPLE_NETWORK_RECEIVE_UNICAST                0x01
+#define EFI_SIMPLE_NETWORK_RECEIVE_MULTICAST              0x02
+#define EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST              0x04
+#define EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS            0x08
+#define EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS_MULTICAST  0x10
+#define EFI_SIMPLE_NETWORK_RECEIVE_INTERRUPT              0x80000000u
+
+typedef union {
+    UINT8 Addr[32];
+} EFI_MAC_ADDRESS;
+
+typedef struct {
+    UINT32         State;
+    UINT32         HwAddressSize;
+    UINT32         MediaHeaderSize;
+    UINT32         MaxPacketSize;
+    UINT32         NvRamSize;
+    UINT32         NvRamAccessSize;
+    UINT32         ReceiveFilterMask;
+    UINT32         ReceiveFilterSetting;
+    UINT32         MaxMCastFilterCount;
+    UINT32         MCastFilterCount;
+    EFI_MAC_ADDRESS MCastFilter[MAX_MCAST_FILTER_CNT];
+    EFI_MAC_ADDRESS CurrentAddress;
+    EFI_MAC_ADDRESS BroadcastAddress;
+    EFI_MAC_ADDRESS PermanentAddress;
+    UINT8          IfType;
+    BOOLEAN        MacAddressChangeable;
+    BOOLEAN        MultipleTxSupported;
+    BOOLEAN        MediaPresentSupported;
+    BOOLEAN        MediaPresent;
+} EFI_SIMPLE_NETWORK_MODE;
+
+typedef struct EFI_SIMPLE_NETWORK_PROTOCOL EFI_SIMPLE_NETWORK;
+struct EFI_SIMPLE_NETWORK_PROTOCOL {
+    UINT64 Revision;
+    EFI_STATUS (EFIAPI *Start)(EFI_SIMPLE_NETWORK *This);
+    EFI_STATUS (EFIAPI *Stop)(EFI_SIMPLE_NETWORK *This);
+    EFI_STATUS (EFIAPI *Initialize)(EFI_SIMPLE_NETWORK *This,
+                                    UINTN ExtraRxBufferSize, UINTN ExtraTxBufferSize);
+    EFI_STATUS (EFIAPI *Reset)(EFI_SIMPLE_NETWORK *This, BOOLEAN ExtendedVerification);
+    EFI_STATUS (EFIAPI *Shutdown)(EFI_SIMPLE_NETWORK *This);
+    EFI_STATUS (EFIAPI *ReceiveFilters)(EFI_SIMPLE_NETWORK *This, UINT32 Enable,
+                                        UINT32 Disable, BOOLEAN ResetMCastFilter,
+                                        UINTN MCastAddrCount, EFI_MAC_ADDRESS *MCastAddr);
+    EFI_STATUS (EFIAPI *StationAddress)(EFI_SIMPLE_NETWORK *This, BOOLEAN Reset,
+                                        EFI_MAC_ADDRESS *New);
+    EFI_STATUS (EFIAPI *Statistics)(EFI_SIMPLE_NETWORK *This, BOOLEAN Reset,
+                                    UINTN *StatisticsSize, void *StatisticsTable);
+    EFI_STATUS (EFIAPI *MCastIpToMac)(EFI_SIMPLE_NETWORK *This, BOOLEAN IPv6,
+                                      void *IP, EFI_MAC_ADDRESS *MAC);
+    EFI_STATUS (EFIAPI *NvData)(EFI_SIMPLE_NETWORK *This, BOOLEAN ReadWrite,
+                                UINTN Offset, UINTN BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *GetStatus)(EFI_SIMPLE_NETWORK *This, UINT32 *InterruptStatus,
+                                   void **TxBuf);
+    EFI_STATUS (EFIAPI *Transmit)(EFI_SIMPLE_NETWORK *This, UINTN HeaderSize,
+                                  UINTN BufferSize, void *Buffer,
+                                  EFI_MAC_ADDRESS *SrcAddr, EFI_MAC_ADDRESS *DestAddr,
+                                  UINT16 *Protocol);
+    EFI_STATUS (EFIAPI *Receive)(EFI_SIMPLE_NETWORK *This, UINTN *HeaderSize,
+                                 UINTN *BufferSize, void *Buffer,
+                                 EFI_MAC_ADDRESS *SrcAddr, EFI_MAC_ADDRESS *DestAddr,
+                                 UINT16 *Protocol);
+    void *WaitForPacket;
+    EFI_SIMPLE_NETWORK_MODE *Mode;
+};
+
+extern EFI_GUID gEfiSimpleNetworkProtocolGuid;
+
 #endif /* UEFI_EFI_H */
