@@ -187,6 +187,45 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
     }
     say_ok("ICMP: echo request/reply through the card", ping_ok);
 
+    // ---- 4b. DNS --------------------------------------------------------
+    // No name exists on every LAN, so this counts as a check only when one is
+    // named on the command line (`--dns www.example.com`); otherwise the answer
+    // is information.  The harness wire and the virtual LAN resolve any name to
+    // their own peer address, which still proves the query left as UDP and a
+    // real answer came back and parsed.
+    const char *dns_name = "uefidos.test";
+    bool dns_is_check = false;
+    if (args && api && api->version >= 0x0100u) {
+        for (const char *p = args; *p; p++) {
+            if (p[0] == '-' && p[1] == '-' && p[2] == 'd' && p[3] == 'n' && p[4] == 's') {
+                const char *v = p + 5;
+                while (*v == ' ' || *v == '\t' || *v == '=') v++;
+                if (*v) { dns_name = v; dns_is_check = true; }
+                break;
+            }
+        }
+    }
+    net_ip resolved;
+    bool dns_ok = false;
+    if (lease.have_dns)
+        dns_ok = net_dns(&ni, lease.dns, dns_name, &resolved, 64) == 0 &&
+                 !net_ip_eq(resolved, net_make_ip(0, 0, 0, 0));
+    u::puts("       DNS: ");
+    u::puts(dns_name);
+    if (dns_ok) {
+        u::puts(" -> ");
+        put_ip(resolved);
+        u::newline();
+    } else if (lease.have_dns) {
+        u::puts(" -- no A record came back");
+        if (!dns_is_check)
+            u::puts(" (this name exists only on the harness: pass --dns NAME)");
+        u::newline();
+    } else {
+        u::puts(" -- the lease carried no DNS server\n");
+    }
+    if (dns_is_check) say_ok("DNS: the name resolved through the leased server", dns_ok);
+
     // ---- 5. the counters saw the traffic --------------------------------
     unsigned short tx1, rx1, drop1, pend1;
     net_counters(&tx1, &rx1, &drop1, &pend1);

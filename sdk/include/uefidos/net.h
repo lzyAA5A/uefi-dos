@@ -458,4 +458,112 @@ static __attribute__((unused)) int net_udp_echo(net_if *ni, net_ip dst, unsigned
     return -1;
 }
 
+/* ---- DNS --------------------------------------------------------------- *
+ * One A-record lookup through the server DHCP handed us -- the last protocol
+ * most programs touch first, and the only one that needs a name rather than an
+ * address.  The query is a single UDP datagram; the parser walks the answer
+ * section and skips compressed names, which is all a resolver needs to skip.
+ *
+ * Note there is no name that exists on every LAN, so NETBOOT resolves a name
+ * only when it is told one (`--dns NAME`) and otherwise treats the answer as
+ * information, not a verdict. */
+static __attribute__((unused)) int net_dns_build(unsigned char *q, int id, const char *name,
+                                                 int *qlen)
+{
+    int n = 0;
+    q[n++] = (unsigned char)(id >> 8);
+    q[n++] = (unsigned char)(id & 0xFF);
+    q[n++] = 0x01; q[n++] = 0x00;          /* RD */
+    q[n++] = 0x00; q[n++] = 0x01;          /* QDCOUNT = 1 */
+    q[n++] = 0x00; q[n++] = 0x00;          /* ANCOUNT */
+    q[n++] = 0x00; q[n++] = 0x00;          /* NSCOUNT */
+    q[n++] = 0x00; q[n++] = 0x00;          /* ARCOUNT */
+    const char *s = name;
+    for (;;) {
+        const char *dot = s;
+        while (*dot && *dot != '.') dot++;
+        int lab = (int)(dot - s);
+        if (lab <= 0 || lab > 63) return -1;
+        if (n + 1 + lab > 250) return -1;
+        q[n++] = (unsigned char)lab;
+        for (int i = 0; i < lab; i++) q[n++] = (unsigned char)s[i];
+        if (!*dot) break;
+        s = dot + 1;
+    }
+    q[n++] = 0x00;                         /* root label */
+    q[n++] = 0x00; q[n++] = 0x01;          /* QTYPE = A */
+    q[n++] = 0x00; q[n++] = 0x01;          /* QCLASS = IN */
+    *qlen = n;
+    return 0;
+}
+
+/* Walk the answer section of a reply.  Returns 0 and fills `out` when an A
+ * record for the first question is found. */
+static __attribute__((unused)) int net_dns_parse(const unsigned char *d, int len, int id,
+                                                 net_ip *out)
+{
+    if (len < 12) return -1;
+    if (((d[0] << 8) | d[1]) != (id & 0xFFFF)) return -1;
+    if (!(d[2] & 0x80)) return -1;                        /* not a response */
+    if ((d[3] & 0x0F) != 0) return -1;                    /* rcode != NOERROR */
+    int qd = (d[4] << 8) | d[5];
+    int an = (d[6] << 8) | d[7];
+    int p = 12;
+    for (int i = 0; i < qd; i++) {                        /* skip questions */
+        while (p < len && d[p]) {
+            if ((d[p] & 0xC0) == 0xC0) { p += 2; break; }
+            p += 1 + d[p];
+        }
+        if (p < len && !d[p]) p++;
+        p += 4;                                           /* type + class */
+        if (p > len) return -1;
+    }
+    for (int i = 0; i < an; i++) {                        /* answers */
+        if (p >= len) return -1;
+        if ((d[p] & 0xC0) == 0xC0) p += 2;
+        else {
+            while (p < len && d[p]) p += 1 + d[p];
+            p++;
+        }
+        if (p + 10 > len) return -1;
+        int type = (d[p] << 8) | d[p + 1];
+        int rdlen = (d[p + 8] << 8) | d[p + 9];
+        p += 10;
+        if (p + rdlen > len) return -1;
+        if (type == 1 && rdlen == 4) {
+            for (int k = 0; k < 4; k++) out->b[k] = d[p + k];
+            return 0;
+        }
+        p += rdlen;
+    }
+    return -1;
+}
+
+static __attribute__((unused)) int net_dns(net_if *ni, net_ip server, const char *name,
+                                           net_ip *out, int timeout_polls)
+{
+    unsigned char q[264];
+    net_frame f;
+    int qlen = 0;
+    if (!ni || !name || !out) return -1;
+    int id = (int)(ni->ident ^ (ni->seq << 8) ^ 0x5A5A);
+    if (net_dns_build(q, id, name, &qlen) != 0) return -1;
+    unsigned short sport = ni->sport;                     /* net_udp_send uses it */
+    if (net_udp_send(ni, server, 53, q, qlen) != 0) return -1;
+    for (int poll = 0; poll < timeout_polls; poll++) {
+        f.len = net_recv(f.data, NET_FRAME_MAX);
+        if (f.len < 42 || net_rd16(f.data + 12) != 0x0800) continue;
+        const unsigned char *ip = f.data + 14;
+        int ihl = (ip[0] & 0x0F) * 4;
+        if (ip[9] != 17) continue;
+        const unsigned char *u = ip + ihl;
+        if (net_rd16(u) != 53) continue;                  /* from the server */
+        if (net_rd16(u + 2) != sport) continue;            /* to us */
+        int pay = (int)net_rd16(u + 4) - 8;
+        if (pay <= 0 || pay > 512) continue;
+        if (net_dns_parse(u + 8, pay, id, out) == 0) return 0;
+    }
+    return -1;
+}
+
 #endif

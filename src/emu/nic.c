@@ -311,6 +311,67 @@ static int vnet_dhcp(const u8 *frame, int len, u8 *reply)
 }
 
 /* ---- the virtual LAN --------------------------------------------------- */
+/* Answer one A query from the virtual LAN.  Every name resolves to the gateway,
+ * which is all a client needs to prove its resolver path end to end: the query
+ * leaves as UDP, the answer comes back as UDP, and the parser has to walk real
+ * labels.  A real LAN has a real server; this one has a wire with an opinion. */
+static int vnet_dns(const u8 *frame, int len, u8 *reply)
+{
+    const u8 *ip = frame + 14;
+    int ihl = (ip[0] & 0x0F) * 4;
+    int tot = (int)rd16be(ip + 2);
+    const u8 *udp = ip + ihl;
+    int plen = (int)rd16be(udp + 4) - 8;          /* DNS message length */
+    if (plen < 12 || ihl + 8 + plen > tot || plen + 16 > 500) return 0;
+    if (len < 14 + ihl + 8 + plen) return 0;
+    const u8 *q = udp + 8;
+    int p = 12;                                   /* walk the QNAME */
+    while (p < plen && q[p]) {
+        if ((q[p] & 0xC0) == 0xC0) { p += 2; break; }
+        p += 1 + q[p];
+    }
+    if (p < plen && !q[p]) p++;
+    p += 4;                                       /* QTYPE + QCLASS */
+    if (p > plen) return 0;
+
+    u8 *o = reply + 14;
+    mem_copy(reply, g_host_mac, 6);
+    mem_copy(reply + 6, g_par, 6);
+    wr16be(reply + 12, 0x0800);
+    mem_copy(o, ip, ihl + 8);                     /* reuse IP + UDP headers */
+    mem_copy(o + 16, ip + 12, 4);                 /* src = gateway */
+    mem_copy(o + 12, ip + 16, 4);                 /* dst = guest */
+    o[8] = 64;
+    int newtot = ihl + 8 + plen + 16;
+    wr16be(o + 2, (u16)newtot);
+    wr16be(o + 10, 0);
+    wr16be(o + 10, ip_checksum(o, ihl));
+    u8 *ou = o + ihl;
+    u16 cport = rd16be(ou);                       /* the client's own port */
+    wr16be(ou, 53);                               /* from the server */
+    wr16be(ou + 2, cport);                        /* to the caller */
+    wr16be(ou + 4, (u16)(8 + plen + 16));
+    wr16be(ou + 6, 0);                            /* UDP checksum off */
+    u8 *r = ou + 8;
+    mem_copy(r, q, plen);
+    r[2] = 0x81;                                  /* QR = 1, RD = 1 */
+    r[3] = 0x80;                                  /* RA = 1, rcode = 0 */
+    wr16be(r + 6, 1);                             /* ANCOUNT = 1 */
+    wr16be(r + 8, 0);
+    wr16be(r + 10, 0);
+    u8 *a = r + plen;
+    a[0] = 0xC0; a[1] = 0x0C;                     /* name -> offset 12 */
+    wr16be(a + 2, 1);                             /* type A */
+    wr16be(a + 4, 1);                             /* class IN */
+    a[6] = 0; a[7] = 0; a[8] = 0; a[9] = 60;      /* TTL 60 s */
+    wr16be(a + 10, 4);
+    a[12] = VNET_GUEST_IP0;
+    a[13] = VNET_GUEST_IP1;
+    a[14] = VNET_GUEST_IP2;
+    a[15] = VNET_HOST_IP3;
+    return 14 + newtot;
+}
+
 static void vnet_send(const u8 *frame, int len)
 {
     if (len < 42) return;                       /* pad short frames */
@@ -386,6 +447,8 @@ static void vnet_send(const u8 *frame, int len)
                 if (dport == 67) {                           /* DHCP server port */
                     g_dhcp_rx++;
                     rlen = vnet_dhcp(frame, len, reply);
+                } else if (to_host && dport == 53) {         /* DNS resolver */
+                    rlen = vnet_dns(frame, len, reply);
                 } else if (to_host && dport == 7) {          /* echo service */
                     mem_copy(reply, g_host_mac, 6);
                     mem_copy(reply + 6, g_par, 6);

@@ -896,12 +896,14 @@ static u8  h_wire_last_tx[HWIRE_FRAME];
 static int h_wire_last_tx_len;
 static u8  h_wire_reply[HWIRE_FRAME];
 static unsigned long h_wire_n_tx, h_wire_n_rx, h_wire_n_dhcp, h_wire_n_arp, h_wire_n_icmp;
+static unsigned long h_wire_n_dns;
 
 int plat_host_wire_tx(void)      { return (int)(h_wire_n_tx & 0x7FFFFFFFul); }
 int plat_host_wire_rx(void)      { return (int)(h_wire_n_rx & 0x7FFFFFFFul); }
 int plat_host_wire_dhcp(void)    { return (int)(h_wire_n_dhcp & 0x7FFFFFFFul); }
 int plat_host_wire_arp(void)     { return (int)(h_wire_n_arp & 0x7FFFFFFFul); }
 int plat_host_wire_icmp(void)    { return (int)(h_wire_n_icmp & 0x7FFFFFFFul); }
+int plat_host_wire_dns(void)     { return (int)(h_wire_n_dns & 0x7FFFFFFFul); }
 int plat_host_wire_last(const u8 **frame)
 {
     if (frame) *frame = h_wire_last_tx;
@@ -1080,7 +1082,69 @@ static int h_wire_dhcp_reply(const u8 *frame, int len)
     return 14 + 20 + 8 + ylen;
 }
 
-/* One peer, three protocols: hand the frame to whichever one recognises it. */
+/* Answer one A query with 192.168.1.1, the wire peer's own address.  A DNS
+ * client needs a name that exists, and on this wire every name does -- the point
+ * of the test is that the query left as UDP and a real answer came back. */
+static int h_wire_dns_reply(const u8 *frame, int len)
+{
+    static const u8 host_ip[4] = { 192, 168, 1, 1 };
+    if (len < 14 + 20 + 8 + 12) return 0;
+    const u8 *ip = frame + 14;
+    if ((ip[0] >> 4) != 4 || ip[9] != 17) return 0;
+    int ihl = (ip[0] & 0x0F) * 4;
+    if (ihl < 20) return 0;
+    const u8 *udp = ip + ihl;
+    if (h_rd16be(udp + 2) != 53) return 0;                 /* to the resolver */
+    int plen = (int)h_rd16be(udp + 4) - 8;
+    if (plen < 12 || plen + 16 > 500) return 0;
+    if (len < 14 + ihl + 8 + plen) return 0;
+    const u8 *q = udp + 8;
+    int p = 12;
+    while (p < plen && q[p]) {
+        if ((q[p] & 0xC0) == 0xC0) { p += 2; break; }
+        p += 1 + q[p];
+    }
+    if (p < plen && !q[p]) p++;
+    p += 4;
+    if (p > plen) return 0;
+
+    u8 *r = h_wire_reply;
+    h_copy(r, frame + 6, 6);                     /* dst = the asker */
+    h_copy(r + 6, h_wire_mac, 6);
+    h_wr16be(r + 12, 0x0800);
+    u8 *o = r + 14;
+    h_copy(o, ip, ihl + 8);                      /* reuse IP + UDP headers */
+    h_copy(o + 12, ip + 16, 4);                  /* src = us */
+    h_copy(o + 16, ip + 12, 4);                  /* dst = the asker */
+    o[8] = 64;
+    int newtot = ihl + 8 + plen + 16;
+    h_wr16be(o + 2, (u16)newtot);
+    h_wr16be(o + 10, 0);
+    h_wr16be(o + 10, h_cksum(o, ihl));
+    u8 *ou = o + ihl;
+    u16 cport = h_rd16be(ou);                    /* the client's own port */
+    h_wr16be(ou, 53);
+    h_wr16be(ou + 2, cport);
+    h_wr16be(ou + 4, (u16)(8 + plen + 16));
+    h_wr16be(ou + 6, 0);                         /* UDP checksum off */
+    u8 *m = ou + 8;
+    h_copy(m, q, plen);
+    m[2] = 0x81;                                 /* QR = 1, RD = 1 */
+    m[3] = 0x80;                                 /* RA = 1, rcode = 0 */
+    h_wr16be(m + 6, 1);                          /* ANCOUNT = 1 */
+    h_wr16be(m + 8, 0);
+    h_wr16be(m + 10, 0);
+    u8 *a = m + plen;
+    a[0] = 0xC0; a[1] = 0x0C;                    /* name -> offset 12 */
+    h_wr16be(a + 2, 1);                          /* type A */
+    h_wr16be(a + 4, 1);                          /* class IN */
+    a[6] = 0; a[7] = 0; a[8] = 0; a[9] = 60;     /* TTL 60 s */
+    h_wr16be(a + 10, 4);
+    h_copy(a + 12, host_ip, 4);
+    return 14 + newtot;
+}
+
+/* One peer, four protocols: hand the frame to whichever one recognises it. */
 static int h_wire_respond(const u8 *frame, int len)
 {
     int r = h_wire_arp_reply(frame, len);
@@ -1089,6 +1153,8 @@ static int h_wire_respond(const u8 *frame, int len)
     if (r > 0) { h_wire_n_icmp++; return r; }
     r = h_wire_dhcp_reply(frame, len);
     if (r > 0) { h_wire_n_dhcp++; return r; }
+    r = h_wire_dns_reply(frame, len);
+    if (r > 0) { h_wire_n_dns++; return r; }
     return 0;
 }
 

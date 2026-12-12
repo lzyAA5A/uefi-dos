@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.23.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.24.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8137,3 +8137,37 @@ the in-emulator LAN (`10.0.2.15/24`, medium line says virtual + NOTE) and 8 ok o
 the harness wire (`UEFIDOS_WIRE=1`, `192.168.1.50/24`, medium line says PHYSICAL
 WIRE); `NETPROBE` 6 ok; `NET16` 2 of 2; Windows 2.10 still reaches its desktop
 (38 frames of 672015 bytes), Windows 2.03 unchanged.
+
+## Round 86 -- the network learns names (1.24.0)
+
+Still not a Windows round.  The IP stack could resolve a MAC from an address,
+echo across a gateway and lease an address from a DHCP server, but every entry
+point started from a *number*.  `net_dns()` closes that gap: a single A query, a
+parser that walks real labels and compression pointers, and two servers that
+answer it -- the virtual LAN and the harness wire.
+
+The interesting part is a bug both servers had inherited.  They built the reply
+by copying the query and swapping the ports, and both read the wrong field:
+
+```c
+u16 sport = rd16be(ou + 2);   /* the DESTINATION port, i.e. 53 */
+```
+
+So the answer went out addressed to port 53, arrived, incremented the receive
+counter, and the client -- polling its own ephemeral port -- never saw it.  The
+symptom was `DNS: uefidos.test -- no A record came back` while `NETBOOT` also
+printed `tx 4, rx 4, dropped 0`: the frame really had come back, and that is
+exactly the sort of half-true evidence that sends you looking in the wrong layer.
+The source port of a datagram is at offset 0 of the UDP header.
+
+`NETBOOT` treats DNS as a check only when a name is supplied
+(`RUN64 TOOLS\NETBOOT.EXE --dns www.example.com`); without it the line is
+information, because no single name exists on every LAN and a test that invents
+one for somebody else's network is a test that fails for the wrong reason.
+
+Verification for this document: `--itest` 96 passed / 0 failed; `NETBOOT` 8 ok on
+the in-emulator LAN (`10.0.2.15/24`, `DNS: uefidos.test -> 10.0.2.2`) and 8 ok on
+the harness wire (`UEFIDOS_WIRE=1`, `192.168.1.50/24`, `-> 192.168.1.1`), and
+9 ok with `--dns uefidos.test` (the resolve becomes an `[ok]` line);
+`NETPROBE` 6 ok; `NET16` 2 of 2; Windows 2.10 still reaches its desktop
+(51 frames of 672015 bytes), Windows 2.03 unchanged.

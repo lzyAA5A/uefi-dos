@@ -456,6 +456,70 @@ fixes, so `snp_open()` now records where it stopped:
 This exists because the alternative -- "the network did not work on the laptop"
 -- wastes a round guessing.
 
+## `net_dns()`: the name, not just the address (1.24.0)
+
+Everything the stack did until now started from an address: an ARP target, a ping
+target, an echo service port.  The one protocol every program touches first is
+the one that turns a *name* into an address, so the SDK now has a resolver and
+the two media learned to answer it.
+
+```
+net_ip server = lease.dns;                  /* DHCP option 6 */
+net_ip addr;
+if (net_dns(&ni, server, "www.example.com", &addr, 64) == 0) { ... }
+```
+
+`net_dns_build()` writes a plain A query (recursion desired, one question, QNAME
+labels, QTYPE 1, QCLASS 1) into 264 bytes; `net_dns_parse()` walks the question
+section and then the answer section, skipping compressed names
+(`(d[p] & 0xC0) == 0xC0`) and returning the first `type 1, rdlen 4` RDATA.
+Compression is the only part that needs care: an answer's name is usually a
+pointer back to the question, so a parser that insists on reading labels sees
+"no answer" on every real server.
+
+`net_dns()` captures `ni->sport` **before** calling `net_udp_send()`, because that
+function does `net_wr16(u, ni->sport++)` -- the port the reply will come back on
+is the value the send consumed, not the value after it.
+
+### The bug the two servers shared
+
+Both the virtual LAN and the harness wire built their reply by copying the
+query's IP and UDP headers and then swapping the ports.  Both swapped the wrong
+field:
+
+```c
+u16 sport = rd16be(ou + 2);   /* this is the DESTINATION port: 53 */
+wr16be(ou, 53);
+wr16be(ou + 2, sport);        /* so the reply went to port 53 as well */
+```
+
+The reply left, arrived, was counted (`tx 4, rx 4`) and was thrown away by the
+client, which was polling its own ephemeral port.  `NETBOOT` printed
+`DNS: uefidos.test -- no A record came back` on both media while a frame-level
+counter said the answer had arrived -- a good reminder that "the frame came back"
+and "the payload reached the right socket" are different claims.  The source port
+of the query is at offset 0 of the UDP header; the destination is at offset 2.
+
+### What the harness answers
+
+Neither the virtual LAN nor the wire can know a real name, so both resolve
+**any** A query to their own peer address (`10.0.2.2` / `192.168.1.1`).  The point
+of the test is not the address: it is that a well-formed query left as UDP, a
+well-formed answer came back as UDP, and the parser walked real labels and a
+compression pointer to find it.
+
+That is also why `NETBOOT` counts the DNS step as a *check* only when it is told a
+name:
+
+```
+RUN64 TOOLS\NETBOOT.EXE --dns www.example.com
+```
+
+Without `--dns`, the line is information (`DNS: uefidos.test -> 192.168.1.1` on the
+harness, `-- no A record came back` on a real LAN, where that name does not
+exist).  A test that fails because it invented a name for somebody else's network
+would be a worse test than one that says nothing.
+
 ## What is deliberately not done yet
 
 * **A DHCP client on the 16-bit side.**  `NETWIRE.COM` sends a DISCOVER and
