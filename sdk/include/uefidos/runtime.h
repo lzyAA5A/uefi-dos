@@ -28,9 +28,38 @@ static void __attribute__((unused)) uefidos_init(const uefidos_exports *api, con
 /* ---- console ------------------------------------------------------------ */
 /* The kernel keeps handle 1 mapped to the console for every process, so
  * "write to handle 1" is the native equivalent of INT 21h AH=40h on STDOUT. */
+static u16 g_log_handle __attribute__((unused));
+static int g_log_on __attribute__((unused));
+
+/* Everything printed also lands in this file, so a test run on a machine we do
+ * not have in front of us produces something the user can hand back instead of
+ * a photograph of the screen.  `--log FILE` is what turns that on. */
+static __attribute__((unused)) int rt_log_open(const char *path)
+{
+    u16 h = 0;
+    g_log_on = 0;
+    if (!path || !*path || !g_api || !g_api->svc || !g_api->svc->create) return 0;
+    if (g_api->svc->create(path, DOS_ATTR_ARCHIVE, &h)) return 0;
+    g_log_handle = h;
+    g_log_on = 1;
+    return 1;
+}
+
+static __attribute__((unused)) void rt_log_close(void)
+{
+    if (g_log_on && g_api && g_api->svc && g_api->svc->close) {
+        g_api->svc->close(g_log_handle);
+    }
+    g_log_on = 0;
+}
+
 static __attribute__((unused)) u16 rt_write_stdout(const void *buf, u32 len)
 {
     u32 put = 0;
+    if (g_log_on) {
+        u32 w = 0;
+        g_api->svc->write(g_log_handle, buf, len, &w);
+    }
     return g_api->svc->write(1, buf, len, &put);
 }
 

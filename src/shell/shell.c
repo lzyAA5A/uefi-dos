@@ -279,18 +279,34 @@ static int type_one(const char *path)
     rc = dos_open(path, 0, &h);
     if (rc != FAT_OK) return rc;
     char buf[512];
-    int prev = 0;
+    /* One line break per source line, whatever the file uses.  Our own tools
+     * write logs through the DOS layer, which stores a text file as CRLF; a
+     * raw copy of that to the console shows up as a blank line between every
+     * line because CR *and* LF each move the cursor.  A pending CR is decided
+     * by the next byte, so CRLF gives one break, a lone CR or a lone LF too,
+     * and a CR split across two reads still works. */
+    int pend_cr = 0;
     for (;;) {
         u32 got = 0;
         rc = dos_read(h, buf, sizeof(buf), &got);
         if (rc != FAT_OK) break;
         if (got == 0) break;
         for (u32 i = 0; i < got; i++) {
-            if (buf[i] == '\n' && prev != '\r') plat_putc('\r');
-            plat_putc(buf[i]);
-            prev = (unsigned char)buf[i];
+            unsigned char c = (unsigned char)buf[i];
+            if (c == '\r') { pend_cr = 1; continue; }
+            if (c == '\n') {
+                pend_cr = 0;
+                plat_putc('\n');      /* plat_putc turns LF into CRLF itself */
+                continue;
+            }
+            if (pend_cr) {
+                pend_cr = 0;
+                plat_putc('\n');
+            }
+            plat_putc((char)c);
         }
     }
+    if (pend_cr) plat_putc('\n');
     dos_close(h);
     return rc;
 }

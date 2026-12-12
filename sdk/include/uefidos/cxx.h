@@ -65,9 +65,12 @@ inline int end(int code)
 
 /* ---- console helpers that understand std::string ----------------------- */
 inline void puts(const char *s) { rt_puts(s ? s : ""); }
-/* anything with c_str() -- std::string and friends */
+/* anything with c_str() -- std::string and friends.  The return type makes the
+ * template disappear for a plain char array: without it, `puts(buf)` deduces
+ * S = char[N], wins over the pointer overload and then asks the array for a
+ * c_str() it does not have (cost one failed build). */
 template <typename S>
-inline void puts(const S &s) { rt_puts(s.c_str()); }
+inline auto puts(const S &s) -> decltype(s.c_str(), void()) { rt_puts(s.c_str()); }
 inline void putc(char c) { rt_putc(c); }
 inline void newline(void) { rt_puts("\n"); }
 inline void puti(long v)

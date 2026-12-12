@@ -70,7 +70,39 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
     namespace u = uefidos::cxx11;
     u::begin(api, args);
 
+    // ---- 0. --log FILE: leave a file behind ------------------------------
+    // A green screen on somebody else's machine is not evidence we can read.
+    // With --log every line printed here is also written to FILE, so the run
+    // can be handed back as a file instead of a photograph.
+    char log_path[64];
+    log_path[0] = 0;
+    if (args) {
+        for (const char *p = args; *p; p++) {
+            if (p[0] == '-' && p[1] == '-' && p[2] == 'l' && p[3] == 'o' && p[4] == 'g' &&
+                (p[5] == ' ' || p[5] == '\t' || p[5] == '=' || p[5] == 0)) {
+                const char *v = p + 5;
+                while (*v == ' ' || *v == '\t' || *v == '=') v++;
+                int n = 0;
+                while (v[n] && v[n] != ' ' && v[n] != '\t' && n < (int)sizeof(log_path) - 1) {
+                    log_path[n] = v[n];
+                    n++;
+                }
+                log_path[n] = 0;
+                break;
+            }
+        }
+    }
+    bool logging = log_path[0] != 0 && rt_log_open(log_path) != 0;
+    struct LogGuard {
+        ~LogGuard() { rt_log_close(); }
+    } log_guard;
+
     u::puts("NETBOOT -- DHCP, then ARP and ICMP, on whatever LAN this is\n");
+    if (logging) {
+        u::puts("       log: ");
+        u::puts(log_path);
+        u::puts("  (every line below is also in that file)\n");
+    }
     u::newline();
 
     // ---- 1. who is the card --------------------------------------------
@@ -197,10 +229,19 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
     bool dns_is_check = false;
     if (args && api && api->version >= 0x0100u) {
         for (const char *p = args; *p; p++) {
-            if (p[0] == '-' && p[1] == '-' && p[2] == 'd' && p[3] == 'n' && p[4] == 's') {
+            if (p[0] == '-' && p[1] == '-' && p[2] == 'd' && p[3] == 'n' && p[4] == 's' &&
+                (p[5] == ' ' || p[5] == '\t' || p[5] == '=' || p[5] == 0)) {
                 const char *v = p + 5;
                 while (*v == ' ' || *v == '\t' || *v == '=') v++;
-                if (*v) { dns_name = v; dns_is_check = true; }
+                // copy to the end of the word: the tail also carries --log FILE
+                static char dns_buf[64];
+                int n = 0;
+                while (v[n] && v[n] != ' ' && v[n] != '\t' && n < (int)sizeof(dns_buf) - 1) {
+                    dns_buf[n] = v[n];
+                    n++;
+                }
+                dns_buf[n] = 0;
+                if (n) { dns_name = dns_buf; dns_is_check = true; }
                 break;
             }
         }

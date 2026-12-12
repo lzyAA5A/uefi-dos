@@ -635,6 +635,78 @@ It is not a laptop with a cable in it, and the difference matters, but a fake
 peer that accepts everything can never catch "the driver rejected every frame",
 and this did.
 
+## A run you can hand back (1.25.0)
+
+Everything up to 1.24.1 ended the same way: a green screen on a machine I do not
+have, described to me in words.  Three small things fix that.
+
+### `--log FILE`
+
+`rt_write_stdout()` in `sdk/include/uefidos/runtime.h` now tees.  With
+`--log FILE` every byte the app prints goes to the console *and* into that file
+(`rt_log_open()` / `rt_log_close()`: create, write, close through the DOS
+service table).  Because the tee sits in the runtime header, every SDK app gets
+it -- not just the network tests, and not just C++.
+
+    RUN64 TOOLS\NETBOOT.EXE --log \NETLOG.TXT --dns www.example.com
+
+`NETLOG.TXT` then holds the same text as the screen, from the banner down to
+`NETBOOT: 9 ok, 0 failed`, medium line included.  Scan it before assuming
+anything: `medium: virtual LAN ...` means the run never touched a cable.
+
+### `NETTEST.BAT`
+
+One command on the stick runs the whole set: `NET` (medium, MAC, link, wire
+counters), `RUN64 TOOLS\NETBOOT.EXE --log \NETLOG.TXT`, then the same with
+`--dns www.example.com` into `NETDNS.TXT`, then `TYPE`s both.  The batch lives
+in `tools/nettest.bat` in the tree, exactly like `tools/bench.bat`, and
+`tools/stage_usb.ps1` copies it to the stick's root -- a batch file that only
+exists on the stick cannot be reviewed.
+
+### `tools/verify_net_vm.py`
+
+Round 87's QEMU + EDK2 recipe was a pile of shell commands.  It is a tool now:
+it assembles `build\vmsnp\` from `build\BOOTX64.EFI` and
+`build\sdk\NETBOOT.EXE`, builds the FAT image, boots it once per NIC (e1000 and
+virtio-net, each behind QEMU's user-mode network -- a DHCP server, a DNS relay
+and an ICMP responder that we did *not* write), reads the console off COM1 and
+asserts each expected line, exiting non-zero on any miss:
+
+    python tools\verify_net_vm.py
+    e1000    PASS
+    virtio   PASS
+    verify_net_vm: PASS -- the firmware NIC path works on e1000, virtio
+
+This is the closest thing to hardware the repository can check by itself, and
+it is the regression that would have caught all three 1.24.1 bugs in a minute.
+
+### Three bugs found during this round
+
+1. **A frame under 60 bytes never leaves the virtio NIC.**  `plat_net_send()`
+   handed the firmware whatever length the stack had built.  Ethernet's minimum
+   frame is 60 bytes (46 of payload) and an ARP request is 42, so on virtio-net
+   the driver passed the buffer through unchanged and the user-mode stack
+   behind it dropped it as malformed -- nothing came back.  The guest's other
+   frames are big enough by accident (DHCP 342 bytes, a DNS query exactly 60),
+   which made the symptom absurdly specific: on virtio, DHCP and DNS worked and
+   ARP did not, while the same binary passed on e1000.  `plat_net_send()` pads
+   to 60 now, where a NIC would.  This is the bug `tools/verify_net_vm.py`
+   caught on its very first run, which is the whole argument for having it.
+2. **`puts(buf)` on a `char` array picked the std::string overload.**  The
+   template in `sdk/include/uefidos/cxx.h` has to be written
+   `template <typename S> inline auto puts(const S &s) -> decltype(s.c_str(), void())`
+   -- without the trailing return type, `S` deduces to `char[64]` for a plain
+   buffer, the template is an exact match and beats the `const char *` overload,
+   and the build stops at `request for member 'c_str' in 's', which is of
+   non-class type 'const char [64]'`.
+3. **`TYPE` double-spaced every log file.**  The DOS write path stores a text
+   file as CRLF, and `plat_putc()` already expands LF into CRLF, so the old
+   "emit a CR before a lone LF" rule sent `<CR><CR><LF>` to the console and each
+   line appeared twice with a blank line between.  `type_one()` in
+   `src/shell/shell.c` now decides a pending CR from the next byte and emits a
+   single LF per source line break: CRLF, a lone CR and a lone LF each give one
+   break, and a CR split across a 512-byte read still works.
+
 ## What is deliberately not done yet
 
 * **A DHCP client on the 16-bit side.**  `NETWIRE.COM` sends a DISCOVER and

@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.24.1).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.25.0).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8234,3 +8234,45 @@ the in-emulator LAN and 8 ok on the harness wire, 9 ok with `--dns` on both;
 `NETBOOT` 8 ok and 9 ok (`DNS: www.example.com -> 172.66.147.243`) under QEMU +
 EDK2 with an e1000; `NETPROBE` 6 ok; `NET16` 2 of 2; Windows 2.10 still reaches
 its desktop (51 frames of 672015 bytes).
+## Round 88 -- a run you can hand back (1.25.0)
+
+Not a Windows round either.  Every network result so far ended as a green screen
+on somebody else's machine, described to me in words, which is a strange thing
+to call verification.
+
+`--log FILE` now tees the console into a file from inside the SDK runtime
+(`rt_write_stdout()` in `sdk/include/uefidos/runtime.h`), so `RUN64
+TOOLS\NETBOOT.EXE --log \NETLOG.TXT` leaves the whole run on the stick, medium
+line included; `tools/nettest.bat` runs `NET` plus both NETBOOT passes and types
+both logs; and the QEMU + EDK2 recipe from Round 87 became
+`tools/verify_net_vm.py`, which builds the image, boots the same `BOOTX64.EFI`
+once with an e1000 and once with virtio-net behind QEMU's own network (a DHCP
+server, a DNS relay and an ICMP responder we did not write), reads the console
+off COM1 and asserts every expected line -- `e1000 PASS / virtio PASS`, or a
+non-zero exit.  That is the regression that would have caught all three 1.24.1
+bugs in a minute.
+
+Writing it found two small bugs worth keeping.  `puts(buf)` on a plain `char`
+array deduced `S = char[64]`, beat the `const char *` overload and then asked
+the array for `c_str()`; the fix is the trailing return type
+`-> decltype(s.c_str(), void())`.  And every log file printed through `TYPE`
+came out double-spaced: the DOS layer stores a text file as CRLF while
+`plat_putc()` already expands LF into CRLF, so the old "emit CR before a lone
+LF" rule sent `<CR><CR><LF>` to the console.  `type_one()` in
+`src/shell/shell.c` now decides a pending CR from the next byte and emits a
+single LF per source line break, so CRLF, a lone CR and a lone LF all give one
+break, and a CR split across a 512-byte read still works.
+
+`--itest` 96 passed, 0 failed.  `NETTEST.BAT` on the virtual LAN: `8 ok` then
+`9 ok`, both logs written and readable.  The Windows guests are untouched.
+
+The new tool earned its keep on its first run.  `plat_net_send()` handed the
+firmware whatever length the stack had built, and Ethernet's minimum frame is
+60 bytes: an ARP request is 42, so on virtio-net the driver passed it through
+unchanged and the user-mode stack behind it dropped the frame as malformed.  The
+guest's other frames are big enough by accident -- DHCP 342 bytes, a DNS query
+exactly 60 -- which made the symptom absurdly specific: on virtio the guest got
+its DHCP lease and its DNS answer and no ARP reply at all, while the same
+binary passed on e1000.  `plat_net_send()` pads to 60 now, where a NIC would,
+and `python tools\verify_net_vm.py` reports `e1000 PASS / virtio PASS`.
+

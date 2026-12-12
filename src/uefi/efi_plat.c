@@ -2157,8 +2157,16 @@ int plat_net_send(const void *frame, int len)
         void *txbuf = 0;
         g_snp->GetStatus(g_snp, &istat, &txbuf);
     }
-    for (int i = 0; i < len; i++)
-        g_snp_tx_buf[i] = ((const u8 *)frame)[i];
+    /* Ethernet's minimum frame is 60 bytes (46 of payload).  A 42-byte ARP
+     * request is below that, and a NIC behind a usermode network stack drops
+     * such a frame instead of padding it.  Our own frames are usually big
+     * enough by accident (DHCP 342, a DNS query 60), which is exactly how this
+     * surfaced: on virtio-net the guest got its DHCP and DNS answers and ARP
+     * got nothing back, while the same binary passed on e1000.  Pad here,
+     * where a NIC would. */
+    int txlen = len < 60 ? 60 : len;
+    for (int i = 0; i < txlen; i++)
+        g_snp_tx_buf[i] = i < len ? ((const u8 *)frame)[i] : 0;
     /* HeaderSize must be 0.  A non-zero HeaderSize does not mean "the frame
      * starts with a media header"; it means "please build the media header for
      * me", and EDK2 then requires DestAddr and Protocol to be non-NULL and
@@ -2168,7 +2176,7 @@ int plat_net_send(const void *frame, int len)
      * so: HeaderSize 0, whole packet in the buffer.  Passing MediaHeaderSize
      * here cost a real-hardware-only bug: Transmit() answered
      * EFI_INVALID_PARAMETER on every frame while everything else looked fine. */
-    EFI_STATUS s = g_snp->Transmit(g_snp, 0, (UINTN)len,
+    EFI_STATUS s = g_snp->Transmit(g_snp, 0, (UINTN)txlen,
                                    g_snp_tx_buf, 0, 0, 0);
     g_snp_last_tx_status = (u32)(s & 0xFFFFFFFFu);
     if (EFI_ERROR(s)) {

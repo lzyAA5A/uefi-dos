@@ -67,7 +67,7 @@ WriteLf "$stage\CONFIG.SYS" @(
 
 WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO.',
-    'ECHO   UEFI-DOS 1.24.1 on real hardware -- booted from this USB stick',
+    'ECHO   UEFI-DOS 1.25.0 on real hardware -- booted from this USB stick',
     'ECHO   ==========================================================',
     'ECHO.',
     'ECHO   BENCH    autobanch: 16 tests in 16/64-bit, saved to B+date.TXT',
@@ -86,6 +86,7 @@ WriteLf "$stage\AUTOEXEC.BAT" @(
     'ECHO   NET16    drive the DP8390 registers from a 16-bit DOS program',
     'ECHO   (NETWIRE needs a DHCP server on the LAN; any home router is one)',
     'ECHO   (NETBOOT is the friendlier one: RUN64 TOOLS\NETBOOT.EXE)',
+    'ECHO   NETTEST  all network tests in one go -- writes NETLOG.TXT to keep',
     'ECHO.',
     'ECHO   TOOLS\   test programs (MOUSETST, CGATEST, VRAM, VESATEST ...)',
     'ECHO   TYPE README.TXT',
@@ -174,6 +175,7 @@ $readme = @(
     '          VRAM.COM       video RAM / mode dump',
     '          VESATEST.COM   VESA BIOS extension report',
     '          BENCH.BAT / WIN101.BAT / WIN104.BAT / WIN203.BAT / WIN210.BAT',
+    '          NETTEST.BAT  (the network self-test; leaves NETLOG.TXT)',
     '',
     'IF YOU SEE "Secure Boot Violation / Invalid signature detected"',
     '---------------------------------------------------------------',
@@ -427,4 +429,10 @@ $files = Get-ChildItem $stage -Recurse -File
 $benchSrc = Join-Path $PSScriptRoot '..\tools\bench.bat'
 if (Test-Path $benchSrc) {
     Copy-Item $benchSrc (Join-Path $PSScriptRoot 'usb\BENCH.BAT') -Force
+}
+
+# The network self-test is a tree file too, so it can grow without this script.
+$netSrc = Join-Path $PSScriptRoot '..\tools\nettest.bat'
+if (Test-Path $netSrc) {
+    Copy-Item $netSrc (Join-Path $PSScriptRoot 'usb\NETTEST.BAT') -Force
 }
