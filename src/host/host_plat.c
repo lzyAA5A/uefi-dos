@@ -1362,6 +1362,20 @@ static int h_wire_respond(const u8 *frame, int len)
 int plat_host_wire_tcp(void) { return (int)(h_wire_n_tcp & 0x7FFFFFFFul); }
 
 int plat_net_present(void) { return h_wire_env(); }
+int plat_net_ifaces(void)
+{
+    return h_wire_env() ? 1 : 0;       /* the harness presents at most one card */
+}
+
+int plat_net_iface(int idx, u8 *mac6, int *media, int *chosen)
+{
+    if (idx != 0 || !h_wire_env()) return 0;
+    for (int i = 0; i < 6; i++) { if (mac6) mac6[i] = h_wire_mac[i]; }
+    if (media) *media = plat_net_link();
+    if (chosen) *chosen = 1;
+    return 1;
+}
+
 int plat_net_link(void)
 {
     /* UEFIDOS_WIRE=down presents the card but no carrier, which is what a

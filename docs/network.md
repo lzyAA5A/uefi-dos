@@ -873,3 +873,38 @@ now checked:
 
 `NETBOOT: 8 ok, 0 failed` in all three, and the medium line says which one it
 was -- which is the whole point of printing it.
+
+## Which card was that? (1.28.2)
+
+"MAC read, link DOWN" is not a diagnosis until you know *which* interface was
+read.  This laptop has two, and now that the host OS could be asked, here is the
+inventory the firmware sits on top of:
+
+| adapter | MAC | state |
+|---|---|---|
+| Realtek PCIe GbE Family Controller (wired) | `30-C5-99-0F-F9-4C` | media disconnected -- no cable |
+| Realtek 8852CE WiFi 6E PCI-E NIC | `9C-C7-D3-8B-CC-CE` | connected, 192.168.1.228/24 |
+
+The wireless one carries the LAN: gateway and DHCP server `192.168.1.1`,
+netmask `255.255.255.0`.  The wired port is present with **no cable in it**, so
+the firmware NIC we opened reported no carrier for the simplest possible reason.
+SNP knows nothing about Wi-Fi association, so on this machine neither interface
+can be up until a cable goes into the GbE port.
+
+`NET` now lists the interfaces instead of only the one it took:
+
+```
+NET: firmware interfaces: 2
+NET:   #0  MAC 9c:c7:d3:8b:cc:ce  media: no carrier
+NET:   #1  MAC 30:c5:99:0f:f9:4c  media: no carrier
+```
+
+`plat_net_ifaces()` / `plat_net_iface(idx, mac6, media, chosen)` in `src/plat.h`
+carry it; `snp_open()` fills them while it enumerates, so the table also says
+`<- this run uses it` on the chosen line.  Harness check with the synthetic wire:
+
+| `UEFIDOS_WIRE` | `NET` output |
+|---|---|
+| unset | `firmware NIC: no boot services (host build)` -- no interface list |
+| `1` | `firmware interfaces: 1` / `#0  MAC 52:54:46:44:4f:aa  media: present   <- this run uses it` |
+| `down` | `firmware interfaces: 1` / `#0  MAC 52:54:46:44:4f:aa  media: no carrier   <- this run uses it` |

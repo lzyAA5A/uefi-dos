@@ -2075,6 +2075,22 @@ static int snp_open_if(void *p)
     return 1;
 }
 
+#define SNP_IF_MAX 8
+static u8 g_snp_if_mac[SNP_IF_MAX][6];
+static u8 g_snp_if_media[SNP_IF_MAX];   /* bit 0 media present, bit 1 chosen */
+static u8 g_snp_if_count;
+
+/* Remember what each SNP instance looked like, so a report can name them:
+ * "MAC read, link DOWN" is not a diagnosis until you know which card. */
+static void snp_if_record(int idx, EFI_SIMPLE_NETWORK *s)
+{
+    EFI_SIMPLE_NETWORK_MODE *md = s ? s->Mode : 0;
+    if (idx < 0 || idx >= SNP_IF_MAX) return;
+    if (md) snp_mac_copy(g_snp_if_mac[idx], &md->CurrentAddress, 6);
+    g_snp_if_media[idx] = (md && (!md->MediaPresentSupported || md->MediaPresent)) ? 1 : 0;
+    if (idx + 1 > (int)g_snp_if_count) g_snp_if_count = (u8)(idx + 1);
+}
+
 /* Prefer a NIC that has a carrier.  A laptop can publish more than one SNP
  * instance -- the Wi-Fi adapter, whose link is never up because SNP knows
  * nothing about association, and a dock or USB Ethernet adapter that is up and
@@ -2104,6 +2120,7 @@ static int snp_open(void)
                     continue;
                 iface[ncand] = q;
                 cand[ncand] = (EFI_SIMPLE_NETWORK *)q;
+                snp_if_record(ncand, cand[ncand]);
                 ncand++;
             }
         }
@@ -2113,17 +2130,28 @@ static int snp_open(void)
     for (i = 0; i < ncand; i++) {
         EFI_SIMPLE_NETWORK_MODE *md = cand[i]->Mode;
         int up = md && (!md->MediaPresentSupported || md->MediaPresent);
-        if (up && snp_open_if(iface[i])) return 1;
+        if (up && snp_open_if(iface[i])) {
+            g_snp_if_media[i] |= 2;            /* this is the one in use */
+            return 1;
+        }
     }
     /* pass 2: anything that opens at all -- a link can come up later, and the
      * medium line will say what it saw */
     for (i = 0; i < ncand; i++)
-        if (snp_open_if(iface[i])) return 1;
+        if (snp_open_if(iface[i])) {
+            g_snp_if_media[i] |= 2;
+            return 1;
+        }
 
     if (ncand == 0) {                  /* firmware with no handle list */
         void *p = 0;
-        if (!EFI_ERROR(gBS->LocateProtocol(&gEfiSimpleNetworkProtocolGuid, 0, &p)) && p)
-            if (snp_open_if(p)) return 1;
+        if (!EFI_ERROR(gBS->LocateProtocol(&gEfiSimpleNetworkProtocolGuid, 0, &p)) && p) {
+            snp_if_record(0, (EFI_SIMPLE_NETWORK *)p);
+            if (snp_open_if(p)) {
+                g_snp_if_media[0] |= 2;
+                return 1;
+            }
+        }
     }
     if (g_snp_stage < 2) g_snp_stage = 2;   /* the firmware publishes no SNP */
     return 0;
@@ -2192,6 +2220,24 @@ int plat_net_link(void)
     if (!snp_open()) return 0;
     if (!g_snp->Mode || !g_snp->Mode->MediaPresentSupported) return 1;
     return g_snp->Mode->MediaPresent ? 1 : 0;
+}
+
+/* How many network interfaces the firmware publishes, and what each one says
+ * about itself.  A laptop has two: the Wi-Fi adapter (never a carrier under
+ * SNP) and the wired one (a cable makes it up). */
+int plat_net_ifaces(void)
+{
+    snp_open();
+    return (int)g_snp_if_count;
+}
+
+int plat_net_iface(int idx, u8 *mac6, int *media, int *chosen)
+{
+    if (idx < 0 || idx >= (int)g_snp_if_count) return 0;
+    for (int i = 0; i < 6; i++) { if (mac6) mac6[i] = g_snp_if_mac[idx][i]; }
+    if (media) *media = g_snp_if_media[idx] & 1;
+    if (chosen) *chosen = (g_snp_if_media[idx] & 2) ? 1 : 0;
+    return 1;
 }
 
 int plat_net_send(const void *frame, int len)

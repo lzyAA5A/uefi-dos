@@ -1180,6 +1180,28 @@ void nic_report(void)
     } else {
         plat_puts(" -- nothing on this machine is wired to a NIC\n");
     }
+    {   /* every interface the firmware publishes, and which one is in use */
+        int nif = plat_net_ifaces();
+        if (nif > 0) {
+            plat_puts("NET: firmware interfaces: ");
+            put_dec((u32)nif);
+            plat_puts("\n");
+            for (int i = 0; i < nif; i++) {
+                u8 m6[6];
+                int media = 0, chosen = 0;
+                if (!plat_net_iface(i, m6, &media, &chosen)) continue;
+                plat_puts("NET:   #");
+                put_dec((u32)i);
+                plat_puts("  MAC ");
+                for (int k = 0; k < MAC_SIZE; k++) {
+                    if (k) plat_putc(':');
+                    put_hex_byte(m6[k]);
+                }
+                plat_puts(media ? "  media: present" : "  media: no carrier");
+                plat_puts(chosen ? "   <- this run uses it\n" : "\n");
+            }
+        }
+    }
     plat_puts("NET: MAC ");
     for (int i = 0; i < MAC_SIZE; i++) {
         put_hex_byte(g_par[i]);

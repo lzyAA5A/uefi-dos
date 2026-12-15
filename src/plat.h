@@ -104,6 +104,10 @@ void plat_free_code(void *p, u32 size);
  * 5 = opened (Start + Initialize + filters done).  0 = not tried yet. */
 int  plat_net_present(void);
 int  plat_net_link(void);
+/* every network interface the firmware publishes: count, then per index its
+ * MAC, whether media is present, and whether this run is using it */
+int plat_net_ifaces(void);
+int plat_net_iface(int idx, u8 *mac6, int *media, int *chosen);
 int  plat_net_mac(u8 *mac6);
 int  plat_net_send(const void *frame, int len);
 int  plat_net_recv(void *buf, int max);

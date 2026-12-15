@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.28.1).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.28.2).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8478,3 +8478,15 @@ bit 2), and `snp_open()` now walks *every* SNP handle preferring one whose media
 is present instead of taking whichever instance `LocateProtocol()` handed back --
 which is how a dock or USB Ethernet adapter would have been missed.  Reproduced
 in the harness with `UEFIDOS_WIRE=down`.  Details in `docs/network.md`.
+
+## Round 92 -- which card was that? (1.28.2)
+
+The real laptop's two interfaces were identified from the host OS: a Realtek
+PCIe GbE (wired, `30-C5-99-0F-F9-4C`) with **no cable in it**, and a Realtek
+8852CE Wi-Fi (`9C-C7-D3-8B-CC-CE`) carrying the network at 192.168.1.228 with
+gateway/DHCP 192.168.1.1.  So the "link DOWN" reported last round had the
+simplest possible cause, and SNP would report the same for the Wi-Fi adapter in
+any case.  `NET` now lists every firmware interface with its MAC and carrier
+state and marks the one the run is using (`plat_net_ifaces()`,
+`plat_net_iface()`), so the next real-machine report names the card instead of
+leaving it to be guessed.  Details in `docs/network.md`.
