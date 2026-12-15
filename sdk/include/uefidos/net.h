@@ -51,10 +51,15 @@ typedef struct net_if {
 /* ---- where are we actually running? ------------------------------------ *
  * "network works" means two very different things in the emulator's own LAN
  * and on a cable, and a test that cannot tell them apart is a test that lies.
- * net_medium() returns bit 0 = physical wire, bit 1 = link up, and the
+ * net_medium() returns bit 0 = physical wire, bit 1 = link up, bit 2 = a
+ * firmware NIC was found but has no carrier, and the
  * firmware-NIC stage in the upper byte (see net_stage_name()). */
 #define NET_MEDIUM_WIRE  0x01
 #define NET_MEDIUM_LINK  0x02
+/* The firmware NIC exists and we read its MAC, but it has no carrier -- on a
+ * laptop that is the Wi-Fi adapter, which SNP never reports a link for.  The
+ * packets then stay on the in-emulator LAN so the programs still run. */
+#define NET_MEDIUM_NIC_DOWN 0x04
 #define NET_MEDIUM_STAGE(m) (((m) >> 8) & 0x3F)
 
 static __attribute__((unused)) int net_medium(void)

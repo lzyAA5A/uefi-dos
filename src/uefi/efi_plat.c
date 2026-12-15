@@ -2026,18 +2026,12 @@ static void snp_mac_copy(u8 *dst, EFI_MAC_ADDRESS *src, int n)
     for (int i = 0; i < n && i < 6; i++) dst[i] = src->Addr[i];
 }
 
-static int snp_open(void)
+/* Open one SNP instance.  Split out of snp_open() so that a machine with
+ * more than one network interface can be asked which one it wants. */
+static int snp_open_if(void *p)
 {
-    void *p = 0;
     EFI_SIMPLE_NETWORK *sn;
     EFI_STATUS st;
-    if (g_snp_tried) return g_snp_tried > 0;
-    g_snp_tried = -1;
-    if (!gBS) { g_snp_stage = 1; return 0; }
-    if (EFI_ERROR(gBS->LocateProtocol(&gEfiSimpleNetworkProtocolGuid, 0, &p)) || !p) {
-        g_snp_stage = 2;               /* firmware publishes no SNP instance */
-        return 0;
-    }
     sn = (EFI_SIMPLE_NETWORK *)p;
     if (!sn->Start || !sn->Initialize || !sn->Transmit || !sn->Receive || !sn->Mode) {
         g_snp_stage = 3;
@@ -2079,6 +2073,60 @@ static int snp_open(void)
     g_snp_tried = 1;
     g_snp_stage = 5;
     return 1;
+}
+
+/* Prefer a NIC that has a carrier.  A laptop can publish more than one SNP
+ * instance -- the Wi-Fi adapter, whose link is never up because SNP knows
+ * nothing about association, and a dock or USB Ethernet adapter that is up and
+ * working.  Taking the first handle blindly is how a working wire gets missed:
+ * reported from a real machine as "the MAC came from the firmware, but link is
+ * DOWN", with a second, live interface right there in the same firmware. */
+static int snp_open(void)
+{
+    void *iface[8];
+    EFI_SIMPLE_NETWORK *cand[8];
+    int ncand = 0, i;
+    EFI_HANDLE *hs = 0;
+    UINTN n = 0;
+
+    if (g_snp_tried) return g_snp_tried > 0;
+    g_snp_tried = -1;
+    if (!gBS) { g_snp_stage = 1; return 0; }
+
+    if (gBS->LocateHandleBuffer && gBS->HandleProtocol) {
+        /* 2 = ByProtocol (EFI_BY_PROTOCOL) */
+        if (!EFI_ERROR(gBS->LocateHandleBuffer(2, &gEfiSimpleNetworkProtocolGuid,
+                                               0, &n, &hs)) && hs) {
+            for (UINTN k = 0; k < n && ncand < 8; k++) {
+                void *q = 0;
+                if (EFI_ERROR(gBS->HandleProtocol(hs[k], &gEfiSimpleNetworkProtocolGuid,
+                                                  &q)) || !q)
+                    continue;
+                iface[ncand] = q;
+                cand[ncand] = (EFI_SIMPLE_NETWORK *)q;
+                ncand++;
+            }
+        }
+    }
+
+    /* pass 1: an interface whose media is present */
+    for (i = 0; i < ncand; i++) {
+        EFI_SIMPLE_NETWORK_MODE *md = cand[i]->Mode;
+        int up = md && (!md->MediaPresentSupported || md->MediaPresent);
+        if (up && snp_open_if(iface[i])) return 1;
+    }
+    /* pass 2: anything that opens at all -- a link can come up later, and the
+     * medium line will say what it saw */
+    for (i = 0; i < ncand; i++)
+        if (snp_open_if(iface[i])) return 1;
+
+    if (ncand == 0) {                  /* firmware with no handle list */
+        void *p = 0;
+        if (!EFI_ERROR(gBS->LocateProtocol(&gEfiSimpleNetworkProtocolGuid, 0, &p)) && p)
+            if (snp_open_if(p)) return 1;
+    }
+    if (g_snp_stage < 2) g_snp_stage = 2;   /* the firmware publishes no SNP */
+    return 0;
 }
 
 int plat_net_present(void)

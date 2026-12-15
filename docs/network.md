@@ -817,3 +817,59 @@ server we did not write.
 | `RUN64 TOOLS\NETBOOT.EXE [--dns NAME] [--http HOST [--path /x]]` | DHCP -> ARP -> ICMP, then a name and a TCP page: no address assumed, so it is the test for real hardware |
 | `TOOLS\NET16.COM` | the same card from 16-bit DOS: DP8390 registers + `INT 7Fh` |
 | `docs/cpp11.md` | the C++11 side of the same SDK the probe is written in |
+
+## When the firmware NIC has no carrier: the first real-machine report (1.28.1)
+
+The first run of NETBOOT.EXE on a real laptop came back with the most
+informative sentence this project has produced:
+
+> 系统成功接管了主板固件的物理网卡，看到mac地址了，但是是link DOWN
+> (the system took over the firmware's NIC and read its MAC, but the link is DOWN)
+
+That is the firmware path working and the medium not existing: the machine is a
+Wi-Fi one, and SNP knows nothing about association, so `MediaPresent` is false
+while `CurrentAddress` is perfectly readable. Two things were wrong with how we
+answered that.
+
+**The medium line did not name it.**  `nic_pick_media()` set `g_wire = 1`
+whenever an SNP instance answered, so packets went to a NIC with no carrier --
+every DHCP retransmit died and the run ended with a silent timeout.  Now a NIC
+that is present but has no link keeps its MAC (it is the real one, and seeing it
+is how the user knew the firmware path worked) and puts the frames back on the
+in-emulator LAN, so the programs still run on that laptop.  The medium line says
+so, in the shell (`NET`) and in the browser/boot test:
+
+```
+medium: virtual LAN inside the emulator, because the firmware NIC has NO LINK
+       (a Wi-Fi adapter reports no carrier under SNP; the MAC above is that
+       card's real one.  Plug in Ethernet or a USB Ethernet adapter to reach
+       your own router.)
+```
+
+`svc->net_media()` grew **bit 2 = `NET_MEDIUM_NIC_DOWN`** for it (DOS API stays
+1.07 -- the word was already a bit field), and the closing NOTE of NETBOOT
+explains the same thing where the verdict is printed.
+
+**A machine can publish more than one interface.**  `snp_open()` used
+`LocateProtocol()`, which returns one arbitrary SNP instance.  On a laptop with a
+dock or a USB Ethernet adapter that is how a working wire gets missed: the
+Wi-Fi instance is found first, its link is down, and the live interface right
+beside it is never looked at.  The firmware path now enumerates every handle
+with `LocateHandleBuffer(ByProtocol)` and `HandleProtocol`, opens the first one
+whose `MediaPresent` is true, and only falls back to "anything that opens" when
+none reports a carrier.  `LocateProtocol` remains the fallback for firmware
+without a handle list.
+
+The harness can reproduce the reported state exactly: `UEFIDOS_WIRE=down`
+presents the card (MAC `52:54:46:44:4F:AA`, SNP "opened") with no carrier, which
+is what `MediaPresent = false` looks like from the guest.  All three paths are
+now checked:
+
+| `UEFIDOS_WIRE` | medium line | lease |
+|---|---|---|
+| unset | `virtual LAN inside the emulator  <-- NOT your cable` | 10.0.2.15 (vnet) |
+| `1` | `PHYSICAL WIRE -- frames go through the firmware NIC, link up` | 192.168.1.50 (wire) |
+| `down` | `virtual LAN ... because the firmware NIC has NO LINK` | 10.0.2.15 (vnet) |
+
+`NETBOOT: 8 ok, 0 failed` in all three, and the medium line says which one it
+was -- which is the whole point of printing it.

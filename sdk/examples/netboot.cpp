@@ -163,6 +163,14 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
     } else if (med & NET_MEDIUM_WIRE) {
         u::puts("PHYSICAL WIRE -- frames go through the firmware NIC, link ");
         u::puts((med & NET_MEDIUM_LINK) ? "up\n" : "DOWN\n");
+    } else if (med & NET_MEDIUM_NIC_DOWN) {
+        u::puts("virtual LAN inside the emulator, because the firmware NIC has "
+                "NO LINK\n");
+        u::puts("       (a Wi-Fi adapter reports no carrier under SNP; the MAC "
+                "above is that\n");
+        u::puts("       card's real one.  Plug in Ethernet or a USB Ethernet "
+                "adapter to reach\n");
+        u::puts("       your own router.)\n");
     } else {
         u::puts("virtual LAN inside the emulator  <-- NOT your cable\n");
     }
@@ -368,8 +376,14 @@ extern "C" int uefidos_main(const uefidos_exports *api, const char *args)
     if (med_known && !(med & NET_MEDIUM_WIRE)) {
         u::puts("NOTE: this ran on the in-emulator LAN (10.0.2.0/24).  Every check above is\n");
         u::puts("      real code, but no frame reached a cable.  On a machine whose firmware\n");
-        u::puts("      has a NIC the medium line reads PHYSICAL WIRE and the lease comes from\n");
-        u::puts("      your own router.\n");
+        u::puts("      has a NIC with a carrier the medium line reads PHYSICAL WIRE and the\n");
+        u::puts("      lease comes from your own router.\n");
+        if (med & NET_MEDIUM_NIC_DOWN) {
+            u::puts("      Here the firmware NIC was found and its MAC read, but its link is\n");
+            u::puts("      down -- a Wi-Fi adapter never reports a carrier through SNP.  The\n");
+            u::puts("      same run over a wired NIC, or a USB Ethernet dongle the firmware\n");
+            u::puts("      knows, takes the physical-wire path.\n");
+        }
         u::newline();
     }
 

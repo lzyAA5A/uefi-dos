@@ -1362,7 +1362,17 @@ static int h_wire_respond(const u8 *frame, int len)
 int plat_host_wire_tcp(void) { return (int)(h_wire_n_tcp & 0x7FFFFFFFul); }
 
 int plat_net_present(void) { return h_wire_env(); }
-int plat_net_link(void)    { return h_wire_env(); }
+int plat_net_link(void)
+{
+    /* UEFIDOS_WIRE=down presents the card but no carrier, which is what a
+     * Wi-Fi adapter looks like through SNP -- the case reported from a real
+     * laptop, and the one the medium line has to name. */
+    const char *v;
+    if (!h_wire_env()) return 0;
+    v = getenv("UEFIDOS_WIRE");
+    if (v && (v[0] == 'd' || v[0] == 'D')) return 0;
+    return 1;
+}
 int plat_net_state(void)   { return h_wire_env() ? 2 : -1; }
 u32 plat_net_mode(int which)
 {

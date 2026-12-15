@@ -93,6 +93,7 @@ static const u8 g_host_mac[MAC_SIZE] = {0x52, 0x55, 0x44, 0x4F, 0x53, 0x01};
  * out of the way.  The choice is made once, on the first reset, because that
  * is where plat_net_mac() hands over the hardware address. */
 static int  g_wire;                  /* 1 = the firmware NIC is the wire */
+static int  g_wire_down;              /* NIC present, no carrier (Wi-Fi) */
 static u32  g_wire_poll_ms;          /* plat_ticks_ms() of the last poll */
 static int  g_wire_polled;           /* 1 once g_wire_poll_ms is meaningful */
 static unsigned g_wire_skip;         /* polls skipped inside one millisecond */
@@ -139,9 +140,15 @@ static void nic_pick_media(void)
 {
     u8 mac[MAC_SIZE];
     g_wire = 0;
+    g_wire_down = 0;
     if (plat_net_present() && plat_net_mac(mac)) {
         mem_copy(g_par, mac, MAC_SIZE);
-        g_wire = 1;
+        if (plat_net_link()) g_wire = 1;
+        else g_wire_down = 1;   /* a real NIC, but it has no carrier: on a
+                                 * laptop that is the Wi-Fi adapter, and SNP
+                                 * reports no link for it.  Frames stay on the
+                                 * virtual LAN so the programs still run, and
+                                 * the medium line says so out loud. */
     }
 }
 
@@ -1075,6 +1082,8 @@ int nic_media_state(void)
     if (g_wire) {
         m |= 1;
         if (plat_net_link()) m |= 2;
+    } else if (g_wire_down) {
+        m |= 4;                  /* firmware NIC present, no carrier */
     }
     m |= (plat_net_stage() & 0x3F) << 8;
     return m;
@@ -1125,6 +1134,12 @@ void nic_report(void)
     if (g_wire) {
         plat_puts("physical wire -- frames go through the firmware NIC, link ");
         plat_puts(plat_net_link() ? "up\n" : "down\n");
+    } else if (g_wire_down) {
+        plat_puts("virtual LAN inside the emulator -- the firmware NIC is there "
+                  "but it has NO LINK\n");
+        plat_puts("NET:   (a Wi-Fi adapter reports no carrier under SNP; plug in "
+                  "Ethernet or a USB\nNET:    Ethernet adapter and the medium "
+                  "line becomes PHYSICAL WIRE)\n");
     } else {
         plat_puts("virtual LAN inside the emulator\n");
     }
@@ -1160,6 +1175,8 @@ void nic_report(void)
         plat_puts(" status 0x");
         put_hex_u32(plat_net_mode(6));
         plat_puts("\n");
+    } else if (g_wire_down) {
+        plat_puts(" -- the card is there, its MAC was read, and it has no link\n");
     } else {
         plat_puts(" -- nothing on this machine is wired to a NIC\n");
     }

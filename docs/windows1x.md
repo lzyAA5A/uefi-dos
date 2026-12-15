@@ -2,7 +2,7 @@
 
 ## Status at a glance (hand-over summary)
 
-**Where this line of work stands (1.28.0).** The machine UEFI-DOS pretends to be
+**Where this line of work stands (1.28.1).** The machine UEFI-DOS pretends to be
 is now consistent with the machine it emulates: an **80286 AT**, not an 8088 XT
 (Round 42).  Windows **1.01** runs its MS-DOS
 Executive with a working pointer (Round 35 and earlier).  Windows **1.04** runs
@@ -8466,3 +8466,15 @@ here rather than left as a surprise.
 The CGA desktop of the same release still boots in UEFI-DOS, and the colour
 install's file set is kept at `F:\1231\_tmp\w104lo` (extracted from
 `F:\1231\_tmp\win104\hd.img`).
+
+## Round 91 -- the firmware NIC reported from real hardware (1.28.1)
+
+First real-machine result of the network work: NETBOOT.EXE took over the
+motherboard firmware's NIC and printed the card's real MAC, but the link was
+DOWN -- the machine is a Wi-Fi laptop, and SNP reports no carrier for a wireless
+adapter.  Two fixes: a NIC with no carrier no longer swallows the run (frames
+stay on the in-emulator LAN and the medium line says why, `NET_MEDIUM_NIC_DOWN`
+bit 2), and `snp_open()` now walks *every* SNP handle preferring one whose media
+is present instead of taking whichever instance `LocateProtocol()` handed back --
+which is how a dock or USB Ethernet adapter would have been missed.  Reproduced
+in the harness with `UEFIDOS_WIRE=down`.  Details in `docs/network.md`.
